@@ -70,9 +70,10 @@ uv run chriek serve
 `chriek serve` keeps API and worker in one process. For a GPU that scales to zero, run the two halves separately: `chriek api` is the always-on, CPU-only API, and `chriek worker` runs on the GPU provider and handles one job per HTTP invocation. chriek pushes each job to the worker; nothing polls a queue, so the provider can stop every worker while no job is pending ([ADR-0001](docs/adr/0001-mvp-architecture.md)). Deploying to a specific provider is up to you.
 
 ```sh
-# Both roles: one shared Postgres database, one shared bucket, one worker token.
+# Both roles: one shared Postgres database, one shared bucket and key prefix, one worker token.
 export CHRIEK_DATABASE_URL="postgresql://chriek:<password>@db.internal:5432/chriek?sslmode=verify-full"
 export CHRIEK_STORAGE=s3 CHRIEK_S3_BUCKET=chriek-images   # plus CHRIEK_S3_* credentials
+export CHRIEK_S3_PREFIX=chriek                              # optional; same value (or unset) in both roles
 export CHRIEK_WORKER_TOKEN="$(openssl rand -hex 32)"        # generate once, give both the same value
 
 # API (CPU host): the usual API settings plus where and how to dispatch.
@@ -89,7 +90,7 @@ export CHRIEK_BACKEND=fake CHRIEK_HOST=0.0.0.0
 uv run chriek worker
 ```
 
-**Shared storage.** Both roles require `CHRIEK_DATABASE_URL` ([Postgres](#postgres)) and `CHRIEK_STORAGE=s3` ([S3 storage](#s3-storage)), pointing at the same database and bucket: the worker reads jobs and reference images the API stored, and the API serves results the worker stored. SQLite or local image storage stops either role with exit code 2 before it opens anything. Each role connects to the database (creating the schema if needed) and checks the bucket before it listens. Processes starting at the same time on a fresh database take turns creating the schema (a Postgres advisory lock), so starting API and workers together is safe. Download links are presigned bucket URLs, as with `chriek serve` on S3.
+**Shared storage.** Both roles require `CHRIEK_DATABASE_URL` ([Postgres](#postgres)) and `CHRIEK_STORAGE=s3` ([S3 storage](#s3-storage)), pointing at the same database and the same `CHRIEK_S3_BUCKET` and `CHRIEK_S3_PREFIX` (or both without the optional prefix): the worker reads jobs and reference images the API stored, and the API serves results the worker stored. SQLite or local image storage stops either role with exit code 2 before it opens anything. Each role connects to the database (creating the schema if needed) and checks the bucket before it listens. Processes starting at the same time on a fresh database take turns creating the schema (a Postgres advisory lock), so starting API and workers together is safe. Download links are presigned bucket URLs, as with `chriek serve` on S3.
 
 Do not run `chriek serve` against a database shared by the serverless roles. `serve` claims queued jobs and marks `running` jobs failed on startup, including jobs a serverless worker is still rendering. See [Job behaviour](#job-behaviour).
 
