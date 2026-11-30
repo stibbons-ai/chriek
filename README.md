@@ -83,9 +83,9 @@ export CHRIEK_DISPATCH_HEADERS='{"Prefer": "respond-async"}'
 export CHRIEK_DISPATCH_ID_HEADER=X-Inference-Id             # optional: provider's inference-ID header
 uv run chriek api
 
-# Worker (its own environment): only the shared settings, the backend and the listen
-# address; it refuses API-only settings such as CHRIEK_API_KEYS. This example uses `fake`.
-export CHRIEK_BACKEND=fake HF_HOME=/data/huggingface CHRIEK_HOST=0.0.0.0
+# Worker from a checkout (its own environment): only the shared settings, the backend and
+# the listen address; it refuses API-only settings such as CHRIEK_API_KEYS. This uses `fake`.
+export CHRIEK_BACKEND=fake CHRIEK_HOST=0.0.0.0
 uv run chriek worker
 ```
 
@@ -120,7 +120,7 @@ Do not run `chriek serve` against a database shared by the serverless roles. `se
 
 The worker token travels in its own header so that a provider gateway can consume `Authorization` for its own credential (`CHRIEK_DISPATCH_TOKEN`). Without TLS between gateway and worker ([native TLS](#native-tls) works for the worker too), the token is readable on that network path.
 
-**Model cache.** The first render after a cold start loads about 20 GB of model weights. For CUDA workers, prefetch the weights to persistent storage and mount the cache as described in [NVIDIA GPUs](#nvidia-gpus-cuda-docker); use `chriek:cuda worker` in place of the image's default `serve` command, with the worker settings above. CUDA never downloads weights. For MLX workers on Apple Silicon, point `HF_HOME` at a persistent volume to avoid downloading on every cold start, supply `HF_TOKEN` from the provider's secret store, and consider `HF_HUB_OFFLINE=1` once the snapshot is cached; see [Apple Silicon](#apple-silicon).
+**Model cache.** The first render after a cold start loads about 20 GB of model weights. For CUDA workers, prefetch the weights to persistent storage and mount the cache as described in [NVIDIA GPUs](#nvidia-gpus-cuda-docker); use `chriek:cuda worker` in place of the image's default `serve` command, passing the shared settings and `CHRIEK_WORKER_TOKEN` from above, plus `CHRIEK_OFFLOAD` for your GPU. Do not pass the example's `CHRIEK_BACKEND=fake` or an `HF_HOME`: the image already sets `CHRIEK_BACKEND=cuda`, `CHRIEK_HOST=0.0.0.0` and `HF_HOME=/hf`, and reads the cache mounted at `/hf/hub`. CUDA never downloads weights. For MLX workers on Apple Silicon, point `HF_HOME` at a persistent volume to avoid downloading on every cold start, supply `HF_TOKEN` from the provider's secret store, and consider `HF_HUB_OFFLINE=1` once the snapshot is cached; see [Apple Silicon](#apple-silicon).
 
 ### Backend dependencies
 
