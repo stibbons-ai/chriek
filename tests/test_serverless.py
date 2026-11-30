@@ -54,6 +54,7 @@ from chriek.cli import main
 from chriek.config import (
     SETTING_NAMES,
     WORKER_SETTING_NAMES,
+    BackendSettings,
     ConfigError,
     Dispatch,
     Role,
@@ -343,6 +344,21 @@ def test_worker_role_refuses_every_api_and_dispatch_setting(name):
     assert PROVIDER_TOKEN not in str(error.value)
 
 
+WORKER_CUDA_ENV = {  # the CUDA image's worker settings, with a non-default listener
+    "CHRIEK_WORKER_TOKEN": WORKER_TOKEN,
+    "CHRIEK_BACKEND": "cuda",
+    "CHRIEK_OFFLOAD": "sequential",
+    "CHRIEK_HOST": "0.0.0.0",  # noqa: S104 - a parsed setting, nothing binds it
+    "CHRIEK_PORT": "9123",
+}
+
+
+def test_worker_role_reads_its_backend_and_listener():
+    settings = WorkerSettings.from_env(SHARED | WORKER_CUDA_ENV)
+    assert settings.backend == BackendSettings("cuda", "sequential")
+    assert (settings.host, settings.port) == ("0.0.0.0", 9123)  # noqa: S104
+
+
 @pytest.mark.parametrize("command", ["api", "worker"])
 def test_role_commands_stop_on_sqlite_before_opening_anything(
     tmp_path, monkeypatch, capsys, command
@@ -366,6 +382,30 @@ def test_role_commands_stop_on_sqlite_before_opening_anything(
     )
     assert WORKER_TOKEN not in error
     assert not (tmp_path / "db").exists()  # the SQLite file `chriek api` was given, unopened
+
+
+@needs_services
+def test_worker_command_builds_its_configured_backend_and_listens_where_told(tmp_path, monkeypatch):
+    for name in [name for name in os.environ if name.upper().startswith("CHRIEK_")]:
+        monkeypatch.delenv(name)
+    for name, value in (worker_env(tmp_path) | WORKER_CUDA_ENV).items():
+        monkeypatch.setenv(name, value)
+    built: list[BackendSettings] = []
+
+    def create_backend(settings: BackendSettings) -> CountingBackend:  # the hardware boundary
+        built.append(settings)
+        return CountingBackend()
+
+    served: list[tuple[FastAPI, dict]] = []
+    monkeypatch.setattr(api_module, "create_backend", create_backend)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: served.append((app, kw)))
+
+    assert main(["worker"]) == 0
+    assert built == [BackendSettings("cuda", "sequential")]
+    [(app, listener)] = served
+    assert (listener["host"], listener["port"]) == ("0.0.0.0", 9123)  # noqa: S104
+    with TestClient(app) as client:  # runs the lifespan, which closes the store
+        assert client.get("/health").json() == {"status": "ok"}
 
 
 # --- walkthroughs over HTTP ----------------------------------------------------------------
@@ -993,15 +1033,18 @@ def test_roles_starting_together_on_a_fresh_database_all_start(tmp_path):
     errors: list[BaseException] = []
 
     def start() -> None:
-        barrier.wait()
         try:
+            barrier.wait(10)
             JobStore(url).close()
         except BaseException as error:  # noqa: BLE001 - collected for the assertion
             errors.append(error)
 
-    threads = [threading.Thread(target=start) for _ in range(6)]
+    # Daemon threads: a hung start fails the test below instead of hanging the run at exit.
+    threads = [threading.Thread(target=start, daemon=True) for _ in range(6)]
     for thread in threads:
         thread.start()
+    deadline = time.monotonic() + 30
     for thread in threads:
-        thread.join(30)
+        thread.join(max(0, deadline - time.monotonic()))
+    assert not [thread for thread in threads if thread.is_alive()], "a start hung"
     assert errors == []
