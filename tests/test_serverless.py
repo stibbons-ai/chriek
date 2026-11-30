@@ -803,14 +803,18 @@ def test_one_worker_process_renders_one_job_at_a_time(tmp_path, monkeypatch):
             threading.Thread(target=lambda n=name, j=job_id: results.update({n: invoke(base, j)}))
             for name, job_id in calls
         ]
-        threads[0].start()
-        assert backend.rendering.wait(10)
-        for thread in threads[1:]:
-            thread.start()
-        assert lock.wait_for_attempts(3)  # both later invocations reached the lock
-        backend.release()
-        for thread in threads:
-            thread.join(20)
+        try:
+            threads[0].start()
+            assert backend.rendering.wait(10)
+            for thread in threads[1:]:
+                thread.start()
+            assert lock.wait_for_attempts(3)  # both later invocations reached the lock
+            assert client.get(f"/jobs/{b}", headers=ALICE).json()["status"] == "queued"
+        finally:
+            backend.release()
+            for thread in threads:
+                if thread.ident is not None:  # joining an unstarted thread raises
+                    thread.join(20)
 
     assert results == {
         "a": (200, {"id": a, "status": "succeeded"}),
