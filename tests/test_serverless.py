@@ -26,16 +26,19 @@ import uvicorn
 from conftest import (
     ALICE,
     ALICE_KEY,
+    BOB,
     POSTGRES_URL,
     S3_URL,
     SIGNING_SECRET,
     SMALL,
     CountingBackend,
     FailingBackend,
+    FakeClock,
     GatedBackend,
     base_env,
     fetch,
     make_image_bytes,
+    post_job,
     submit,
     wait_for,
 )
@@ -308,6 +311,7 @@ def test_dispatch_logs_but_contains_a_failure_to_record_the_delivery_failure(mon
         "CHRIEK_DISPATCH_HEADERS",
         "CHRIEK_DISPATCH_ID_HEADER",
         "CHRIEK_DISPATCH_TIMEOUT_SECONDS",
+        "CHRIEK_QUEUED_TIMEOUT_SECONDS",
         "CHRIEK_WORKER_TOKEN",
     ],
 )
@@ -514,8 +518,8 @@ def worker(tmp_path: Path, backend) -> Iterator[str]:
 
 
 @contextmanager
-def api(tmp_path: Path, url: str, **changes: str) -> Iterator[TestClient]:
-    app = create_app(Settings.from_env(api_env(tmp_path, url, **changes), Role.API))
+def api(tmp_path: Path, url: str, clock=time.time, **changes: str) -> Iterator[TestClient]:
+    app = create_app(Settings.from_env(api_env(tmp_path, url, **changes), Role.API), clock=clock)
     with TestClient(app) as client:
         yield client
 
@@ -1074,3 +1078,149 @@ def test_roles_starting_together_on_a_fresh_database_all_start(tmp_path):
         thread.join(max(0, deadline - time.monotonic()))
     assert not [thread for thread in threads if thread.is_alive()], "a start hung"
     assert errors == []
+
+
+# --- stranded queued jobs (CHRIEK_QUEUED_TIMEOUT_SECONDS) ----------------------------------
+
+
+def test_api_role_queued_timeout_defaults_to_900_and_is_configurable(tmp_path):
+    assert Settings.from_env(config_api_env(tmp_path), Role.API).queued_timeout_seconds == 900
+    configured = config_api_env(tmp_path, CHRIEK_QUEUED_TIMEOUT_SECONDS="60")
+    assert Settings.from_env(configured, Role.API).queued_timeout_seconds == 60
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "1.5"])
+def test_api_command_rejects_an_invalid_queued_timeout(tmp_path, monkeypatch, capsys, raw):
+    for name in [name for name in os.environ if name.upper().startswith("CHRIEK_")]:
+        monkeypatch.delenv(name)
+    for name, value in config_api_env(tmp_path, CHRIEK_QUEUED_TIMEOUT_SECONDS=raw).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(cli_module, "create_app", lambda *a, **kw: pytest.fail("app started"))
+
+    assert main(["api"]) == 2
+    assert capsys.readouterr().err.startswith(
+        "chriek: configuration error: CHRIEK_QUEUED_TIMEOUT_SECONDS must be"
+    )
+
+
+def queued_timeout_error(seconds: int) -> str:
+    return f"timed out: not picked up by a worker within {seconds} seconds"
+
+
+def shared_store(tmp_path: Path) -> JobStore:
+    return JobStore(make_url(base_env(tmp_path)["CHRIEK_DATABASE_URL"]))
+
+
+def stored(store: JobStore, job_id: str, owner: str = "alice") -> tuple:
+    job = store.get(owner, job_id)
+    return job.status, job.error, job.finished_at
+
+
+@needs_services
+def test_stranded_full_queue_frees_at_the_next_submission_without_polling(tmp_path):
+    clock = FakeClock(time.time())
+    backend = CountingBackend()
+    provider = Provider(status=202)  # acknowledges each delivery, then loses it
+    with (
+        serving(provider.app) as provider_url,
+        api(
+            tmp_path,
+            provider_url,
+            clock=clock,
+            CHRIEK_MAX_QUEUED_JOBS="2",
+            CHRIEK_QUEUED_TIMEOUT_SECONDS="60",
+        ) as client,
+    ):
+        stranded = [submit(client, **SMALL)["id"] for _ in range(2)]
+        clock.advance(60)
+        at_deadline = post_job(client, **SMALL)
+        assert at_deadline.status_code == 429, "exactly the timeout is not overdue"
+        clock.advance(1)
+        expired_at = clock()
+
+        accepted = post_job(client, **SMALL)
+
+        assert accepted.status_code == 202, accepted.text
+        store = shared_store(tmp_path)
+        try:
+            for job_id in stranded:  # read directly: nobody polled them
+                assert stored(store, job_id) == ("failed", queued_timeout_error(60), expired_at)
+            assert stored(store, accepted.json()["id"])[0] == "queued"
+            # The lost delivery arrives late: the worker finds the job failed, renders nothing.
+            with worker(tmp_path, backend) as base:
+                assert invoke(base, stranded[0]) == (200, {"id": stranded[0], "status": "failed"})
+            assert stored(store, stranded[0]) == ("failed", queued_timeout_error(60), expired_at)
+        finally:
+            store.close()
+        polled = client.get(f"/jobs/{stranded[0]}", headers=ALICE).json()
+        assert (polled["status"], polled["error"], polled["images"]) == (
+            "failed",
+            queued_timeout_error(60),
+            [],
+        )
+        assert polled["finished_at"] == api_module._iso(expired_at)
+    assert backend.renders == 0
+
+
+@needs_services
+def test_poll_expires_only_the_polled_stale_queued_job(tmp_path):
+    clock = FakeClock(time.time())
+    provider = Provider(status=202)
+    with (
+        serving(provider.app) as provider_url,
+        api(tmp_path, provider_url, clock=clock, CHRIEK_QUEUED_TIMEOUT_SECONDS="60") as client,
+    ):
+        old, sibling = (submit(client, **SMALL)["id"] for _ in range(2))
+        bobs = submit(client, headers=BOB, **SMALL)["id"]
+        clock.advance(30)
+        young = submit(client, **SMALL)["id"]
+        clock.advance(30)
+        assert client.get(f"/jobs/{old}", headers=ALICE).json()["status"] == "queued"
+        clock.advance(1)
+
+        assert client.get(f"/jobs/{young}", headers=ALICE).json()["status"] == "queued"
+        assert client.get(f"/jobs/{bobs}", headers=ALICE).status_code == 404
+        polled = client.get(f"/jobs/{old}", headers=ALICE).json()
+
+        assert (polled["status"], polled["error"]) == ("failed", queued_timeout_error(60))
+        assert polled["finished_at"] == api_module._iso(clock())
+        store = shared_store(tmp_path)
+        try:
+            assert stored(store, old) == ("failed", queued_timeout_error(60), clock())
+            for job_id, owner in ((sibling, "alice"), (young, "alice"), (bobs, "bob")):
+                assert stored(store, job_id, owner) == ("queued", None, None)
+        finally:
+            store.close()
+
+
+@needs_services
+def test_a_claimed_job_outlives_the_queued_timeout_at_poll_and_admission(tmp_path):
+    clock = FakeClock(time.time())
+    backend = GatedBackend()
+    provider = Provider(status=202)
+    with (
+        serving(provider.app) as provider_url,
+        api(
+            tmp_path,
+            provider_url,
+            clock=clock,
+            CHRIEK_MAX_QUEUED_JOBS="1",
+            CHRIEK_QUEUED_TIMEOUT_SECONDS="60",
+        ) as client,
+        worker(tmp_path, backend) as base,
+    ):
+        job_id = submit(client, **SMALL)["id"]
+        results = []
+        thread = threading.Thread(target=lambda: results.append(invoke(base, job_id)))
+        thread.start()
+        assert backend.rendering.wait(10)
+        clock.advance(61)
+
+        assert client.get(f"/jobs/{job_id}", headers=ALICE).json()["status"] == "running"
+        assert post_job(client, **SMALL).status_code == 202
+        assert client.get(f"/jobs/{job_id}", headers=ALICE).json()["status"] == "running"
+        backend.release()
+        thread.join(20)
+        job = wait_for(client, job_id)
+    assert (job["status"], job["error"]) == ("succeeded", None)
+    assert results == [(200, {"id": job_id, "status": "succeeded"})]

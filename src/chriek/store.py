@@ -14,6 +14,7 @@ from sqlalchemy import (
     Index,
     String,
     Text,
+    case,
     create_engine,
     event,
     func,
@@ -33,6 +34,7 @@ from chriek.storage import StorageError, private_database
 QUEUED, RUNNING, SUCCEEDED, FAILED = "queued", "running", "succeeded", "failed"
 INTERRUPTED_ERROR = "interrupted: the server stopped while this job was running"
 TIMED_OUT_ERROR = "timed out: the job ran longer than CHRIEK_JOB_TIMEOUT_SECONDS"
+QUEUED_TIMED_OUT_ERROR = "timed out: not picked up by a worker within {} seconds"
 # Advisory-lock name for schema creation, hashed like owner names; a key collision only
 # serialises the two, never breaks either.
 SCHEMA_LOCK = "schema:jobs"
@@ -135,8 +137,14 @@ class JobStore:
         reference_count: int = 0,
         now: float,
         max_queued: int,
+        queued_timeout: int | None = None,
     ) -> Job | None:
         """Queue a job unless `owner` already has `max_queued` queued jobs; None if full.
+
+        With `queued_timeout`, the owner's queued jobs created more than that many seconds
+        before `now` fail first, in the admitting transaction, so they free their slots; that
+        expiry is committed even when the job itself is then rejected. The lock-free read
+        below never rejects while such a stale job exists.
 
         A queue that is already full when read is rejected by that read alone, without
         locks, so a flood of submissions against a full queue doesn't hold up other writers
@@ -158,13 +166,17 @@ class JobStore:
         been committed. Any other exception means nothing was committed.
         """
         jobs = Job.__table__
-        queued = (
-            select(func.count())
-            .select_from(jobs)
-            .where(jobs.c.owner == owner, jobs.c.status == QUEUED)
-        )
+        owner_queued = (jobs.c.owner == owner, jobs.c.status == QUEUED)
+        queued = select(func.count()).select_from(jobs).where(*owner_queued)
+        early_count = queued
+        if queued_timeout is not None:
+            cutoff = now - queued_timeout
+            # 0 sends a queue holding a stale job on to the locked path, which expires it.
+            early_count = queued.with_only_columns(
+                case((func.min(jobs.c.created_at) < cutoff, 0), else_=func.count())
+            )
         with self._session() as session:
-            if session.scalar(queued) >= max_queued:
+            if session.scalar(early_count) >= max_queued:
                 return None
         values = {
             "id": job_id or str(uuid.uuid7()),
@@ -188,12 +200,23 @@ class JobStore:
             with self._session() as session:
                 if self._engine.dialect.name == "postgresql":
                     session.execute(select(func.pg_advisory_xact_lock(_owner_lock_key(owner))))
+                if queued_timeout is not None:
+                    session.execute(
+                        update(jobs)
+                        .where(*owner_queued, jobs.c.created_at < cutoff)
+                        .values(
+                            status=FAILED,
+                            error=QUEUED_TIMED_OUT_ERROR.format(queued_timeout),
+                            finished_at=now,
+                        )
+                    )
                 seq = session.scalar(
                     insert(jobs)
                     .from_select(list(values), row.where(has_room))
                     .returning(jobs.c.seq)
                 )
                 if seq is None:
+                    session.commit()  # keeps the expiry; no job was inserted either way
                     return None
                 session.add_all(references)
                 session.flush()  # so that commit() below only sends COMMIT
@@ -258,6 +281,28 @@ class JobStore:
                 update(Job)
                 .where(Job.id == job_id, Job.status == QUEUED)
                 .values(status=FAILED, error=error, finished_at=now)
+            )
+            return result.rowcount == 1
+
+    def fail_queued_timed_out(
+        self, owner: str, job_id: str, timeout_seconds: int, now: float
+    ) -> bool:
+        """Fail the owner's job if it is still queued more than `timeout_seconds` after it was
+        created. Conditional like `claim`, so of the two at most one wins."""
+        with self._session.begin() as session:
+            result = session.execute(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.owner == owner,
+                    Job.status == QUEUED,
+                    Job.created_at < now - timeout_seconds,
+                )
+                .values(
+                    status=FAILED,
+                    error=QUEUED_TIMED_OUT_ERROR.format(timeout_seconds),
+                    finished_at=now,
+                )
             )
             return result.rowcount == 1
 

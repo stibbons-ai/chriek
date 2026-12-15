@@ -63,6 +63,7 @@ SETTING_NAMES = frozenset(
         "CHRIEK_OFFLOAD",
         "CHRIEK_PORT",
         "CHRIEK_PUBLIC_URL",
+        "CHRIEK_QUEUED_TIMEOUT_SECONDS",
         "CHRIEK_S3_ACCESS_KEY_ID",
         "CHRIEK_S3_BUCKET",
         "CHRIEK_S3_ENDPOINT_URL",
@@ -158,7 +159,8 @@ class Role(StrEnum):
 
 # Refused, not ignored: a setting that does nothing in a role must not look active there.
 _REFUSED_SETTINGS = {
-    Role.HOME: DISPATCH_NAMES | {"CHRIEK_WORKER_TOKEN"},
+    # Home mode's own worker runs every queued job, so it never expires one.
+    Role.HOME: DISPATCH_NAMES | {"CHRIEK_QUEUED_TIMEOUT_SECONDS", "CHRIEK_WORKER_TOKEN"},
     Role.API: frozenset({"CHRIEK_BACKEND", "CHRIEK_OFFLOAD"}),  # the API never loads a model
     Role.WORKER: SETTING_NAMES - WORKER_SETTING_NAMES,
 }
@@ -244,6 +246,8 @@ class Settings:
     allowed_hosts: tuple[str, ...]  # proxy mode's accepted Host names; empty in api-key mode
     backend: BackendSettings = BackendSettings()
     dispatch: Dispatch | None = None  # set only for `chriek api`
+    # Set only for `chriek api`: queued time, from created_at, after which a job fails.
+    queued_timeout_seconds: int | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str], role: Role = Role.HOME) -> Settings:
@@ -277,10 +281,11 @@ class Settings:
             raise ConfigError(
                 "CHRIEK_SIGNING_SECRET must differ from every CHRIEK_API_KEYS name and key"
             )
-        database, storage, dispatch = _database(env), _storage(env), None
+        database, storage, dispatch, queued_timeout = _database(env), _storage(env), None, None
         if role is Role.API:
             database, storage = _shared_storage(role, database, storage)
             dispatch = _dispatch(env, {signing_secret, *api_keys, *api_keys.values()})
+            queued_timeout = _int(env, "CHRIEK_QUEUED_TIMEOUT_SECONDS", 900, 1, 7 * 24 * 3600)
         return cls(
             public_url=_public_url(env.get("CHRIEK_PUBLIC_URL", "")),
             database=database,
@@ -301,6 +306,7 @@ class Settings:
             ),
             backend=backend,
             dispatch=dispatch,
+            queued_timeout_seconds=queued_timeout,
         )
 
 

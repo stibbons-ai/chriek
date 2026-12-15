@@ -11,9 +11,11 @@ from conftest import (
     BOB,
     POSTGRES_URL,
     SMALL,
+    FakeClock,
     StepBackend,
     base_env,
     connect_db,
+    db_dump,
     post_job,
     running,
     submit,
@@ -359,3 +361,189 @@ def test_admission_racing_an_uncommitted_admission_never_exceeds_the_cap(tmp_pat
     assert admitted is not None
     assert raced is None, "two admissions shared the last queued slot"
     assert stored_prompts(tmp_path) == ["p"]
+
+
+# --- queued-job expiry (`chriek api`'s CHRIEK_QUEUED_TIMEOUT_SECONDS) ----------------------
+
+QUEUED_TIMEOUT = 900
+QUEUED_TIMED_OUT = "timed out: not picked up by a worker within 900 seconds"
+JOB = {"prompt": "p", "image_count": 1, "width": 16, "height": 16, "seed": 1}
+
+
+def job_store(tmp_path) -> JobStore:
+    return JobStore(Settings.from_env(base_env(tmp_path)).database)
+
+
+def admit(store: JobStore, now: float, owner: str = "alice", cap: int = 2):
+    return store.create(owner=owner, now=now, max_queued=cap, queued_timeout=QUEUED_TIMEOUT, **JOB)
+
+
+def outcome(store: JobStore, job_id: str, owner: str = "alice") -> tuple:
+    job = store.get(owner, job_id)
+    return job.status, job.error, job.finished_at
+
+
+def test_admission_expires_the_owners_stale_queued_jobs_before_counting(tmp_path):
+    store = job_store(tmp_path)
+    try:
+        stale = [admit(store, 1000.0).id, admit(store, 1001.0).id]
+        bob_stale = admit(store, 1000.0, owner="bob").id
+        now = 1001.0 + QUEUED_TIMEOUT + 1
+
+        admitted = admit(store, now)
+
+        assert admitted is not None and admitted.status == "queued"
+        for job_id in stale:
+            assert outcome(store, job_id) == ("failed", QUEUED_TIMED_OUT, now)
+        assert outcome(store, bob_stale, "bob") == ("queued", None, None)
+        assert admit(store, now).status == "queued", "both stale slots were freed"
+        assert admit(store, now) is None
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("age", [QUEUED_TIMEOUT, QUEUED_TIMEOUT - 1], ids=["at-deadline", "young"])
+def test_admission_keeps_a_full_queue_of_unexpired_jobs_and_rejects(tmp_path, age):
+    store = job_store(tmp_path)
+    try:
+        admit(store, 1000.0)
+        admit(store, 1000.0 + age / 2)
+        before = db_dump(tmp_path)
+        assert admit(store, 1000.0 + age) is None
+        assert db_dump(tmp_path) == before
+    finally:
+        store.close()
+
+
+def test_rejection_by_fresh_jobs_still_records_the_expiry_of_stale_ones(tmp_path):
+    # A lowered cap: two fresh jobs alone fill it, two stale ones are over it.
+    store = job_store(tmp_path)
+    try:
+        stale = [admit(store, 0.0, cap=4).id for _ in range(2)]
+        fresh = [admit(store, 500.0, cap=4).id for _ in range(2)]
+        now = 1000.0
+        assert admit(store, now, cap=2) is None
+        for job_id in stale:
+            assert outcome(store, job_id) == ("failed", QUEUED_TIMED_OUT, now)
+        for job_id in fresh:
+            assert outcome(store, job_id) == ("queued", None, None)
+    finally:
+        store.close()
+
+
+def test_admission_never_expires_a_claimed_job_and_expiry_beats_a_later_claim(tmp_path):
+    store = job_store(tmp_path)
+    try:
+        claimed, expiring = admit(store, 0.0).id, admit(store, 0.0).id
+        assert store.claim(claimed, now=1.0) is not None
+        now = 1000.0
+        assert admit(store, now) is not None
+        assert outcome(store, claimed) == ("running", None, None)
+        assert outcome(store, expiring) == ("failed", QUEUED_TIMED_OUT, now)
+        assert store.claim(expiring, now=now + 1) is None
+        assert outcome(store, expiring) == ("failed", QUEUED_TIMED_OUT, now)
+    finally:
+        store.close()
+
+
+def test_expiring_one_queued_job_leaves_its_siblings_and_other_jobs_alone(tmp_path):
+    store = job_store(tmp_path)
+    try:
+        target, sibling = admit(store, 0.0).id, admit(store, 0.0).id
+        young = admit(store, 500.0, cap=3).id
+        bob = admit(store, 0.0, owner="bob").id
+        now = 1000.0
+        assert not store.fail_queued_timed_out("alice", young, QUEUED_TIMEOUT, now)
+        assert not store.fail_queued_timed_out("bob", target, QUEUED_TIMEOUT, now)
+        assert outcome(store, target) == ("queued", None, None)
+        assert store.fail_queued_timed_out("alice", target, QUEUED_TIMEOUT, now)
+        assert not store.fail_queued_timed_out("alice", target, QUEUED_TIMEOUT, now + 1)
+        assert outcome(store, target) == ("failed", QUEUED_TIMED_OUT, now)
+        for job_id, owner in ((sibling, "alice"), (young, "alice"), (bob, "bob")):
+            assert outcome(store, job_id, owner) == ("queued", None, None)
+    finally:
+        store.close()
+
+
+def test_concurrent_admissions_reclaiming_stale_slots_never_exceed_the_cap(tmp_path):
+    database = Settings.from_env(base_env(tmp_path)).database
+    stores = [JobStore(database) for _ in range(2)]
+    cap, attempts = 3, 16
+    start = threading.Barrier(attempts)
+
+    def race(n: int):
+        start.wait(10)
+        return admit(stores[n % 2], 1000.0, cap=cap)
+
+    try:
+        stale = [admit(stores[0], 0.0, cap=cap).id for _ in range(cap)]
+        with ThreadPoolExecutor(attempts) as pool:
+            admitted = [job for job in pool.map(race, range(attempts)) if job is not None]
+        assert len(admitted) == cap
+        for job_id in stale:
+            assert outcome(stores[1], job_id) == ("failed", QUEUED_TIMED_OUT, 1000.0)
+        with connect_db(tmp_path) as db:
+            queued = db.scalar(text("SELECT count(*) FROM jobs WHERE status = 'queued'"))
+        assert queued == cap
+    finally:
+        for store in stores:
+            store.close()
+
+
+@pytest.mark.parametrize("winner", ["expiry", "claim"])
+def test_expiry_and_claim_racing_on_separate_connections_have_one_winner(tmp_path, winner):
+    # The winner pauses before its COMMIT; the loser, on its own connection, must wait for it
+    # and then find the job no longer queued.
+    database = Settings.from_env(base_env(tmp_path)).database
+    first, second = JobStore(database), JobStore(database)
+    job_id = admit(second, 0.0, cap=1).id
+    written, release = threading.Event(), threading.Event()
+
+    def pause_before_commit(_connection):
+        written.set()
+        release.wait(10)
+
+    event.listen(first._engine, "commit", pause_before_commit)
+    expire = lambda store: admit(store, 1000.0, cap=1)  # noqa: E731
+    claim = lambda store: store.claim(job_id, 1000.0)  # noqa: E731
+    paused_call, racing_call = (expire, claim) if winner == "expiry" else (claim, expire)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            paused = pool.submit(paused_call, first)
+            assert written.wait(10)
+            racing = pool.submit(racing_call, second)
+            wait([racing], timeout=1)
+            release.set()
+            paused_result, racing_result = paused.result(10), racing.result(10)
+    finally:
+        release.set()
+        first.close()
+        second.close()
+
+    store = job_store(tmp_path)
+    try:
+        if winner == "expiry":
+            assert paused_result is not None, "the stale job's slot admitted the new one"
+            assert racing_result is None, "the claim lost to expiry"
+            assert outcome(store, job_id) == ("failed", QUEUED_TIMED_OUT, 1000.0)
+        else:
+            assert paused_result is not None and racing_result is not None
+            assert outcome(store, job_id) == ("running", None, None)
+    finally:
+        store.close()
+
+
+def test_home_queue_never_expires_queued_jobs(tmp_path):
+    clock = FakeClock()
+    backend = StepBackend()
+    with running(tmp_path, backend=backend, clock=clock, CHRIEK_MAX_QUEUED_JOBS="1") as client:
+        submit(client, prompt="running", **SMALL)
+        backend.wait_started(1)
+        queued = submit(client, prompt="queued", **SMALL)
+        clock.advance(30 * 24 * 3600)
+
+        assert client.get(f"/jobs/{queued['id']}", headers=ALICE).json()["status"] == "queued"
+        assert post(client, "rejected").status_code == 429
+        backend.step(2)
+        assert wait_for(client, queued["id"])["status"] == "succeeded"
+    assert backend.prompts == ["running", "queued"]
