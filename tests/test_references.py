@@ -168,13 +168,17 @@ def _png_chunk(kind: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
 
-def _palette_png_without_plte(trns: bytes = b"\x00") -> bytes:
+def _palette_png_without_plte(
+    trns: bytes = b"\x00", size: tuple[int, int] = (16, 16), exif: bytes = b""
+) -> bytes:
     """Invalid PNG: colour type 3 (palette) with a tRNS but no PLTE chunk."""
-    ihdr = struct.pack(">IIBBBBB", 16, 16, 8, 3, 0, 0, 0)
-    idat = zlib.compress(b"\x00" * 17 * 16)
+    width, height = size
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 3, 0, 0, 0)
+    idat = zlib.compress(b"\x00" * (width + 1) * height)
     return (
         b"\x89PNG\r\n\x1a\n"
         + _png_chunk(b"IHDR", ihdr)
+        + (_png_chunk(b"eXIf", exif) if exif else b"")
         + _png_chunk(b"tRNS", trns)
         + _png_chunk(b"IDAT", idat)
         + _png_chunk(b"IEND", b"")
@@ -1410,6 +1414,33 @@ def test_non_rgb_and_transparent_references_are_stored_as_plain_rgb(tmp_path):
                 assert stored.mode == "RGB", name
                 assert "transparency" not in stored.info, name
         assert backend.renders == 8
+
+
+@pytest.mark.parametrize("orientation", range(1, 9))
+def test_exif_orientation_keeps_legacy_outcome_for_palette_png_without_plte(
+    client, tmp_path, orientation
+):
+    # Before the decode/transform split, a transposed copy converted fine while an
+    # untransposed one failed; both outcomes stay as they were.
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    upload = _palette_png_without_plte(size=(24, 16), exif=exif.tobytes()[6:])
+    files = [("references", ("no-plte.png", upload, "image/png"))]
+    if orientation == 1:
+        resp = post_multipart(client, data=FORM_16, files=files)
+        assert resp.status_code == 422, resp.text
+        assert "not a valid image" in resp.json()["detail"][0]["msg"]
+        assert stored_images(tmp_path) == []
+        assert stored_owners(tmp_path) == []
+        return
+    job = submit_multipart(client, data=FORM_16, files=files)
+    assert wait_for(client, job["id"])["status"] == "succeeded"
+    stored = _stored_reference(tmp_path, job["id"])
+    assert stored.format == "PNG"
+    assert stored.mode == "RGB"
+    assert stored.size == ((16, 24) if orientation >= 5 else (24, 16))
+    assert "transparency" not in stored.info
+    assert dict(stored.getexif()) == {}
 
 
 def test_reference_pixel_limit_includes_exact_boundary(tmp_path, monkeypatch):

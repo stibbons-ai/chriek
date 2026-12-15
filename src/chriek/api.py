@@ -878,13 +878,15 @@ def _decode_reference_png(
             # ImageOps.exif_transpose would also re-serialise the whole EXIF block.
             method = _ORIENTATION_TRANSPOSE.get(image.getexif().get(_EXIF_ORIENTATION))
             if (
-                image.mode == "P"
+                method is None
+                and image.mode == "P"
                 and image.palette is None
                 and isinstance(image.info.get("transparency"), int)
             ):
                 # A palette PNG without PLTE whose tRNS marks a single transparent index
                 # (Pillow stores it as an int): convert() fails on it (AssertionError, or
                 # AttributeError under `python -O`). A byte-string tRNS converts fine.
+                # A transposed copy converts fine, so such uploads stay accepted as before.
                 raise ValueError("PNG transparency without a palette")
             # The upload is decoded; any failure from here on is chriek's, not the input's.
             try:
