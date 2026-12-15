@@ -431,6 +431,22 @@ def test_rejection_by_fresh_jobs_still_records_the_expiry_of_stale_ones(tmp_path
         store.close()
 
 
+def test_admission_expires_an_overdue_job_but_keeps_one_exactly_at_the_deadline(tmp_path):
+    # The overdue job sends admission past the lock-free read; the locked expiry still
+    # spares the job created exactly `QUEUED_TIMEOUT` seconds ago.
+    store = job_store(tmp_path)
+    try:
+        overdue, at_deadline = admit(store, 0.0).id, admit(store, 100.0).id
+
+        admitted = admit(store, 1000.0)
+
+        assert admitted is not None and admitted.status == "queued"
+        assert outcome(store, overdue) == ("failed", QUEUED_TIMED_OUT, 1000.0)
+        assert outcome(store, at_deadline) == ("queued", None, None)
+    finally:
+        store.close()
+
+
 def test_admission_never_expires_a_claimed_job_and_expiry_beats_a_later_claim(tmp_path):
     store = job_store(tmp_path)
     try:
