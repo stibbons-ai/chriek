@@ -1,4 +1,5 @@
-"""HTTP API: job submission and polling (authenticated), signed image downloads (no key)."""
+"""HTTP API: job submission and polling (API key or trusted proxy), signed image downloads
+(no key)."""
 
 import io
 import json
@@ -250,6 +251,8 @@ def create_app(
     if settings.auth_mode is AuthMode.PROXY:
         # Proxy mode only: with no authentication, a Host check is what stops DNS rebinding
         # from letting a browser page drive chriek. Missing or malformed Host also gets 400.
+        # The middleware reads only the first Host header: uvicorn's h11 parser, not chriek,
+        # rejects duplicates, so another ASGI server embedding this app must do so itself.
         app.add_middleware(
             TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts, www_redirect=False
         )

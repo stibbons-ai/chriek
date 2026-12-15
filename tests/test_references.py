@@ -44,10 +44,11 @@ from conftest import (
     stored_owners,
     submit,
     wait_for,
+    watch_admission,
 )
 from fastapi.testclient import TestClient
 from PIL import Image, ImageCms, ImageFile, ImageOps, PngImagePlugin
-from sqlalchemy import Select, event, text
+from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -2971,21 +2972,8 @@ def test_full_queue_rejects_every_transport_and_leaves_no_reference_artifacts(tm
 
 
 @pytest.mark.local_storage
-def test_admission_lost_after_the_early_count_saw_room_is_429_without_artifacts(
-    tmp_path, monkeypatch
-):
+def test_admission_lost_after_the_early_count_saw_room_is_429_without_artifacts(tmp_path):
     red, blue = (200, 0, 0), (0, 0, 200)
-    original_scalar = Session.scalar
-    early_counts: list[int] = []
-
-    def early_count_sees_room(self, statement, *args, **kwargs):
-        # Only the standalone pre-check is a plain SELECT count; the admitting
-        # INSERT ... SELECT still counts for real, as a competing admission would leave it.
-        if isinstance(statement, Select) and "count(" in str(statement):
-            early_counts.append(original_scalar(self, statement, *args, **kwargs))
-            return 0
-        return original_scalar(self, statement, *args, **kwargs)
-
     backend = StepBackend()
     with running(tmp_path, backend=backend, CHRIEK_MAX_QUEUED_JOBS="1") as client:
         try:
@@ -2994,15 +2982,14 @@ def test_admission_lost_after_the_early_count_saw_room_is_429_without_artifacts(
             queued = submit(client, prompt="queued", **SMALL)
             before = _admission_state(tmp_path)
 
-            with monkeypatch.context() as patch:
-                patch.setattr(Session, "scalar", early_count_sees_room)
+            with watch_admission(stale_early_count=True) as seen:
                 rejected = post_multipart(
                     client,
                     data=FORM_16 | {"prompt": "raced"},
                     files=[_reference_file("a.png", red), _reference_file("b.png", blue)],
                 )
 
-            assert early_counts == [1], "the early count saw the full queue and was overridden"
+            assert seen == ["count 1", "insert"], "the INSERT must decide a stale admission"
             assert rejected.status_code == 429, rejected.text
             assert "location" not in rejected.headers
             assert _admission_state(tmp_path) == before, (

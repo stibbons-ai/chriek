@@ -18,6 +18,7 @@ from conftest import (
     running,
     submit,
     wait_for,
+    watch_admission,
 )
 from sqlalchemy import event, text
 
@@ -151,6 +152,47 @@ def test_capacity_returns_once_a_queued_job_starts_running(tmp_path):
         backend.wait_started(4)
         backend.step()
     assert backend.prompts == ["first", "second", "third", "after"]
+
+
+def test_lowering_the_cap_rejects_until_the_queue_drains_below_it(tmp_path):
+    # The operator lowers CHRIEK_MAX_QUEUED_JOBS from 5 to 2 and restarts while alice has more
+    # queued. Her jobs stay queued; new ones wait until fewer than 2 are.
+    before, after = StepBackend(), StepBackend()
+    with running(tmp_path, backend=before, CHRIEK_MAX_QUEUED_JOBS="5") as old:
+        submit(old, prompt="interrupted", **SMALL)
+        before.wait_started(1)
+        queued = [submit(old, prompt=f"queued-{n}", **SMALL)["id"] for n in range(4)]
+
+        # A second process on the same database, as after a restart; its worker takes queued-0.
+        with running(tmp_path, backend=after, CHRIEK_MAX_QUEUED_JOBS="2") as client:
+            after.wait_started(1)  # 3 queued at cap 2; no worker queries until a step
+            with watch_admission() as seen:
+                rejected = post(client, "over")
+            assert (rejected.status_code, rejected.json()) == (429, queue_full(2))
+            assert seen == ["count 3"], "the early count alone rejects an over-cap queue"
+            with watch_admission(stale_early_count=True) as seen:
+                rejected = post(client, "stale")
+            assert (rejected.status_code, rejected.json()) == (429, queue_full(2))
+            assert seen == ["count 3", "insert"]
+
+            after.step(1)
+            after.wait_started(2)  # 2 queued: still at the cap
+            assert post(client, "at-cap").status_code == 429
+            after.step(1)
+            after.wait_started(3)  # 1 queued
+            accepted = post(client, "accepted")
+            assert accepted.status_code == 202, accepted.text
+
+            after.step(3)
+            for job_id in (*queued, accepted.json()["id"]):
+                assert wait_for(client, job_id)["status"] == "succeeded"
+        before.step(1)  # the first process's render ends; its job was already failed
+    assert after.prompts == [*(f"queued-{n}" for n in range(4)), "accepted"]
+    assert stored_prompts(tmp_path) == [
+        "interrupted",
+        *(f"queued-{n}" for n in range(4)),
+        "accepted",
+    ]
 
 
 class FailingStepBackend(StepBackend):

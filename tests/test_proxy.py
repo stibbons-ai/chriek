@@ -1,4 +1,6 @@
-"""In proxy mode every client is one shared owner, whatever headers it sends."""
+"""Proxy mode: every client is one shared owner whatever headers it sends, Host names are
+checked against CHRIEK_ALLOWED_HOSTS (validated at startup), api-key mode leaves Host
+unchecked, and switching modes never moves jobs between owners."""
 
 import uuid
 from urllib.parse import urlsplit
@@ -211,14 +213,9 @@ def test_jobs_never_cross_between_api_key_and_proxy_mode(tmp_path, key_name):
 
 
 def test_no_api_key_name_can_own_the_proxy_owners_jobs(tmp_path):
-    # Key names can't contain ":", so configuring the proxy owner as a key name is either
-    # rejected or parsed as a different legal name: no api-key owner is the proxy owner.
+    # Key names can't contain ":": the entry splits at the first one, so the owner is "proxy".
     env = base_env(tmp_path) | {"CHRIEK_API_KEYS": f"{PROXY_OWNER}:{ALICE_KEY}"}
-    try:
-        owners = Settings.from_env(env).api_keys.keys()
-    except ConfigError:
-        owners = set()
-    assert PROXY_OWNER not in owners
+    assert Settings.from_env(env).api_keys == {"proxy": "shared:" + ALICE_KEY}
 
 
 def test_explicit_api_key_mode_still_requires_a_key(tmp_path):
