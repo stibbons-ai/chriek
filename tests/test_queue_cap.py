@@ -490,8 +490,9 @@ def test_concurrent_admissions_reclaiming_stale_slots_never_exceed_the_cap(tmp_p
             store.close()
 
 
+@pytest.mark.parametrize("trigger", ["admission", "poll"])
 @pytest.mark.parametrize("winner", ["expiry", "claim"])
-def test_expiry_and_claim_racing_on_separate_connections_have_one_winner(tmp_path, winner):
+def test_expiry_and_claim_racing_on_separate_connections_have_one_winner(tmp_path, winner, trigger):
     # The winner pauses before its COMMIT; the loser, on its own connection, must wait for it
     # and then find the job no longer queued.
     database = Settings.from_env(base_env(tmp_path)).database
@@ -504,7 +505,12 @@ def test_expiry_and_claim_racing_on_separate_connections_have_one_winner(tmp_pat
         release.wait(10)
 
     event.listen(first._engine, "commit", pause_before_commit)
-    expire = lambda store: admit(store, 1000.0, cap=1)  # noqa: E731
+    if trigger == "admission":
+        expire = lambda store: admit(store, 1000.0, cap=1)  # noqa: E731
+    else:
+        expire = lambda store: store.fail_queued_timed_out(  # noqa: E731
+            "alice", job_id, QUEUED_TIMEOUT, 1000.0
+        )
     claim = lambda store: store.claim(job_id, 1000.0)  # noqa: E731
     paused_call, racing_call = (expire, claim) if winner == "expiry" else (claim, expire)
     try:
@@ -523,11 +529,16 @@ def test_expiry_and_claim_racing_on_separate_connections_have_one_winner(tmp_pat
     store = job_store(tmp_path)
     try:
         if winner == "expiry":
-            assert paused_result is not None, "the stale job's slot admitted the new one"
+            # Admission returns the admitted job, poll expiry True.
+            assert paused_result not in (None, False), "expiry won"
             assert racing_result is None, "the claim lost to expiry"
             assert outcome(store, job_id) == ("failed", QUEUED_TIMED_OUT, 1000.0)
         else:
-            assert paused_result is not None and racing_result is not None
+            assert paused_result is not None, "the claim won"
+            if trigger == "admission":
+                assert racing_result is not None, "the claimed job freed the slot"
+            else:
+                assert racing_result is False, "the poll's expiry lost to the claim"
             assert outcome(store, job_id) == ("running", None, None)
     finally:
         store.close()

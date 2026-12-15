@@ -1224,3 +1224,42 @@ def test_a_claimed_job_outlives_the_queued_timeout_at_poll_and_admission(tmp_pat
         job = wait_for(client, job_id)
     assert (job["status"], job["error"]) == ("succeeded", None)
     assert results == [(200, {"id": job_id, "status": "succeeded"})]
+
+
+@needs_services
+def test_a_claim_between_the_polls_read_and_its_expiry_keeps_the_job_running(tmp_path, monkeypatch):
+    # The poll reads the job queued and overdue; a worker claims it before the expiry writes.
+    clock = FakeClock(time.time())
+    backend = GatedBackend()
+    provider = Provider(status=202)
+    results = []
+    expire = JobStore.fail_queued_timed_out
+
+    def claim_first(store, *args):
+        thread.start()
+        assert backend.rendering.wait(10), "the worker never claimed the job"
+        return expire(store, *args)
+
+    monkeypatch.setattr(JobStore, "fail_queued_timed_out", claim_first)
+    with (
+        serving(provider.app) as provider_url,
+        api(tmp_path, provider_url, clock=clock, CHRIEK_QUEUED_TIMEOUT_SECONDS="60") as client,
+        worker(tmp_path, backend) as base,
+    ):
+        job_id = submit(client, **SMALL)["id"]
+        thread = threading.Thread(target=lambda: results.append(invoke(base, job_id)))
+        clock.advance(61)
+
+        polled = client.get(f"/jobs/{job_id}", headers=ALICE).json()
+
+        assert (polled["status"], polled["error"]) == ("running", None)
+        store = shared_store(tmp_path)
+        try:
+            assert stored(store, job_id) == ("running", None, None)
+        finally:
+            store.close()
+        backend.release()
+        thread.join(20)
+        job = wait_for(client, job_id)
+    assert (job["status"], job["error"]) == ("succeeded", None)
+    assert results == [(200, {"id": job_id, "status": "succeeded"})]
