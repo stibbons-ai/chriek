@@ -2576,6 +2576,65 @@ def test_bug_in_the_structure_walk_is_logged_and_not_reported_as_an_invalid_imag
         assert healthy["status"] == "succeeded"
 
 
+def _raise_internal(*args, **kwargs):
+    raise OSError("normalize-detail-SENTINEL")
+
+
+@pytest.mark.parametrize(
+    ("step", "reference"),
+    [
+        # A real oriented JPEG decodes fine; chriek's own transpose then fails.
+        ("transpose", _oriented_jpeg()),
+        # A real palette PNG decodes fine; chriek's PNG encode then fails.
+        ("encode", _png_bytes(Image.new("P", (16, 16), 0), transparency=0)),
+    ],
+    ids=["transpose", "encode"],
+)
+def test_failure_after_decoding_is_a_logged_500_not_an_invalid_image(
+    tmp_path, monkeypatch, caplog, step, reference
+):
+    backend = CountingBackend()
+    with running(tmp_path, backend=backend) as client:
+        if step == "transpose":
+            monkeypatch.setattr(Image.Image, "transpose", _raise_internal)
+        else:
+            monkeypatch.setitem(Image.SAVE, "PNG", _raise_internal)
+        response = post_multipart(
+            client, data=FORM_16, files=[("references", ("r.img", reference, "image/png"))]
+        )
+        monkeypatch.undo()
+        assert response.status_code == 500, response.text
+        assert response.json() == {"detail": "internal error"}
+        _assert_nothing_persisted(tmp_path, backend)
+        [record] = [r for r in caplog.records if r.name == "chriek.api" and r.exc_info]
+        assert record.levelno == logging.ERROR
+        assert record.exc_info[0] is OSError
+
+        # The same upload is accepted once normalization works again.
+        healthy = submit_multipart(
+            client, data=FORM_16, files=[("references", ("r.img", reference, "image/png"))]
+        )
+        assert wait_for(client, healthy["id"])["status"] == "succeeded"
+
+
+def test_openapi_publishes_json_and_multipart_job_request_bodies(client):
+    schema = client.get("/openapi.json").json()
+    content = schema["paths"]["/jobs"]["post"]["requestBody"]["content"]
+
+    ref = content["application/json"]["schema"]["$ref"]
+    assert ref == "#/components/schemas/JobRequest"
+    target = schema
+    for part in ref.removeprefix("#/").split("/"):
+        target = target[part]
+    assert target["title"] == "JobRequest"
+    assert target["required"] == ["prompt"]
+
+    multipart = content["multipart/form-data"]["schema"]
+    assert multipart["required"] == ["prompt"]
+    assert multipart["properties"]["references"]["type"] == "array"
+    assert multipart["properties"]["references"]["items"] == {"type": "string", "format": "binary"}
+
+
 _INFLATE_BOMB = zlib.compress(b"0" * 1_000_000)
 
 

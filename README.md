@@ -166,13 +166,13 @@ uvx --from 'huggingface-hub==2.4.0' hf download black-forest-labs/flux-3-image-k
   --include 'text_encoder/*' --include LICENSE.md --include NOTICE.md
 ```
 
-Build the image from a clean checkout. Untracked Python files under `src/` are build inputs. The build installs the `cuda` extra from `uv.lock` and the runtime image contains only the Python environment, no source checkout, `uv`, weights or tokens. The image runs offline (`HF_HUB_OFFLINE=1`) and reads the model cache from a read-only `/hf/hub` mount. Mount only `$HF_HOME/hub`, never all of `$HF_HOME`: that also holds your Hugging Face token (`hf auth login` writes `$HF_HOME/token`). The commands run as your own user (`--user`), which can read the cache and write the mounted output directory. They assume your user can reach the Docker socket; membership in the `docker` group is root-equivalent on that host, so grant it only to users you would give root:
+Build the image from a clean checkout. Untracked Python files under `src/` are build inputs. The build installs the `cuda` extra from `uv.lock` and the runtime image contains only the Python environment, no source checkout, `uv`, weights or tokens. The image runs offline (`HF_HUB_OFFLINE=1`) and reads the model cache from a read-only `/hf/hub` mount. Mount only the cache's `hub` subdirectory, never all of `$HF_HOME`: that also holds your Hugging Face token (`hf auth login` writes `$HF_HOME/token`). Each command finds it with `${HF_HOME:-$HOME/.cache/huggingface}/hub`, so it works in a fresh shell where `HF_HOME` is unset and honors a custom exported `HF_HOME`. The commands run as your own user (`--user`), which can read the cache and write the mounted output directory. They assume your user can reach the Docker socket; membership in the `docker` group is root-equivalent on that host, so grant it only to users you would give root:
 
 ```sh
 docker build -t chriek:cuda .
 mkdir -p out
 docker run --rm --gpus all --user "$(id -u):$(id -g)" \
-  -v "$HF_HOME/hub:/hf/hub:ro" -v "$PWD/out:/out" -e CHRIEK_OFFLOAD=sequential \
+  -v "${HF_HOME:-$HOME/.cache/huggingface}/hub:/hf/hub:ro" -v "$PWD/out:/out" -e CHRIEK_OFFLOAD=sequential \
   chriek:cuda smoke --prompt "A red bicycle in the rain" --out /out/bicycle.png
 ```
 
@@ -183,18 +183,18 @@ To serve, pass the server settings from [Install and run](#install-and-run-uv) (
 ```sh
 mkdir -m 700 chriek-data
 docker run -d --gpus all --user "$(id -u):$(id -g)" -p 127.0.0.1:8000:8000 \
-  -v "$HF_HOME/hub:/hf/hub:ro" -v "$PWD/chriek-data:/data" \
+  -v "${HF_HOME:-$HOME/.cache/huggingface}/hub:/hf/hub:ro" -v "$PWD/chriek-data:/data" \
   -e CHRIEK_DB_PATH=/data/chriek.db -e CHRIEK_STORAGE_DIR=/data/images \
   -e CHRIEK_OFFLOAD=sequential -e CHRIEK_API_KEYS -e CHRIEK_SIGNING_SECRET \
   -e CHRIEK_PUBLIC_URL=http://127.0.0.1:8000 chriek:cuda
 ```
 
-Without socket access, prefix only the `docker` commands with `sudo`. Run `mkdir` as yourself, without `sudo`: the container runs as your user and can't write to directories owned by root. Your shell expands `$(id -u)`, `$HF_HOME` and `$PWD` before `sudo` runs, so they still name your user and paths. For serving, `sudo` drops exported variables by default, so the container would get neither secret and `chriek serve` would stop at startup; preserve them by name:
+Without socket access, prefix only the `docker` commands with `sudo`. Run `mkdir` as yourself, without `sudo`: the container runs as your user and can't write to directories owned by root. Your shell expands `$(id -u)`, the cache path and `$PWD` before `sudo` runs, so they still name your user and paths. For serving, `sudo` drops exported variables by default, so the container would get neither secret and `chriek serve` would stop at startup; preserve them by name:
 
 ```sh
 sudo --preserve-env=CHRIEK_API_KEYS,CHRIEK_SIGNING_SECRET docker run -d --gpus all \
   --user "$(id -u):$(id -g)" -p 127.0.0.1:8000:8000 \
-  -v "$HF_HOME/hub:/hf/hub:ro" -v "$PWD/chriek-data:/data" \
+  -v "${HF_HOME:-$HOME/.cache/huggingface}/hub:/hf/hub:ro" -v "$PWD/chriek-data:/data" \
   -e CHRIEK_DB_PATH=/data/chriek.db -e CHRIEK_STORAGE_DIR=/data/images \
   -e CHRIEK_OFFLOAD=sequential -e CHRIEK_API_KEYS -e CHRIEK_SIGNING_SECRET \
   -e CHRIEK_PUBLIC_URL=http://127.0.0.1:8000 chriek:cuda
@@ -216,7 +216,7 @@ An edit with three references in the CUDA image, after three text-to-image rende
 
 ```sh
 docker run --rm --gpus all --user "$(id -u):$(id -g)" \
-  -v "$HF_HOME/hub:/hf/hub:ro" -v "$PWD/out:/out" -e CHRIEK_OFFLOAD=sequential \
+  -v "${HF_HOME:-$HOME/.cache/huggingface}/hub:/hf/hub:ro" -v "$PWD/out:/out" -e CHRIEK_OFFLOAD=sequential \
   chriek:cuda smoke --prompt "Create a new photograph using all three reference images. Take the bicycle from the first image,
 keeping its black wheels and saddle. Repaint its frame and fork using the teal swatch on the left of the
 second image. Place the entire bicycle side-on across the foreground stone path from the third image, with
