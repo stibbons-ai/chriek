@@ -291,7 +291,7 @@ class Settings:
             url_ttl_seconds=_int(env, "CHRIEK_URL_TTL_SECONDS", 900, 1, 7 * 24 * 3600),
             job_timeout_seconds=_int(env, "CHRIEK_JOB_TIMEOUT_SECONDS", 3600, 1, 7 * 24 * 3600),
             limits=limits,
-            host=env.get("CHRIEK_HOST", "127.0.0.1"),
+            host=_host(env),
             port=_int(env, "CHRIEK_PORT", 8000, 1, 65535),
             tls=_tls(env),
             allowed_hosts=(
@@ -327,11 +327,22 @@ class WorkerSettings:
             storage=storage,
             worker_token=_worker_token(env),
             job_timeout_seconds=_int(env, "CHRIEK_JOB_TIMEOUT_SECONDS", 3600, 1, 7 * 24 * 3600),
-            host=env.get("CHRIEK_HOST", "127.0.0.1"),
+            host=_host(env),
             port=_int(env, "CHRIEK_PORT", 8000, 1, 65535),
             tls=_tls(env),
             backend=backend,
         )
+
+
+def _host(env: Mapping[str, str]) -> str:
+    """Like the TLS variables, a set but blank value is an error: asyncio would listen on
+    every interface for it, so an unset template variable must not open the server publicly."""
+    host = env.get("CHRIEK_HOST", "127.0.0.1")
+    if not host.strip():
+        raise ConfigError(
+            "CHRIEK_HOST must not be empty or whitespace only; unset it for 127.0.0.1"
+        )
+    return host
 
 
 def _refuse(env: Mapping[str, str], role: Role) -> None:
@@ -571,7 +582,10 @@ def _auth_mode(raw: str) -> AuthMode:
 def _no_api_keys(raw: str) -> dict[str, str]:
     # Proxy mode never checks keys; refusing them keeps operators from relying on them.
     if raw.strip():
-        raise ConfigError("CHRIEK_API_KEYS must be unset or empty when CHRIEK_AUTH_MODE is 'proxy'")
+        raise ConfigError(
+            "CHRIEK_API_KEYS must be unset, empty or whitespace only when CHRIEK_AUTH_MODE is "
+            "'proxy'"
+        )
     return {}
 
 
@@ -667,8 +681,8 @@ def _tls(env: Mapping[str, str]) -> Tls | None:
     if not keyfile:
         raise ConfigError("CHRIEK_TLS_KEYFILE must not be empty")
     tls = Tls(certfile=Path(certfile), keyfile=Path(keyfile))
-    # Diagnostics only, naming the bad variable but not its value, which may be pasted key
-    # material: the pair load below stays authoritative.
+    # A requirement, not just a diagnostic: the pair load below would also read a FIFO or
+    # /dev/fd/N. Errors name the bad variable but not its value, which may be pasted key material.
     for name, path in (("CHRIEK_TLS_CERTFILE", tls.certfile), ("CHRIEK_TLS_KEYFILE", tls.keyfile)):
         if not path.is_file() or not os.access(path, os.R_OK):
             raise ConfigError(

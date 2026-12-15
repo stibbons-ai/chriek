@@ -359,6 +359,28 @@ def test_worker_role_reads_its_backend_and_listener():
     assert (settings.host, settings.port) == ("0.0.0.0", 9123)  # noqa: S104
 
 
+ROLE_SETTINGS = {
+    "serve": lambda tmp_path, env: Settings.from_env(base_env(tmp_path) | env),
+    "api": lambda tmp_path, env: Settings.from_env(config_api_env(tmp_path, **env), Role.API),
+    "worker": lambda _tmp, env: WorkerSettings.from_env(
+        SHARED | {"CHRIEK_WORKER_TOKEN": WORKER_TOKEN} | env
+    ),
+}
+
+
+@pytest.mark.parametrize("role", ROLE_SETTINGS)
+def test_every_role_listens_on_loopback_unless_told_otherwise(tmp_path, role):
+    assert ROLE_SETTINGS[role](tmp_path, {}).host == "127.0.0.1"
+
+
+# asyncio listens on every interface for an empty host: a blank value must not mean that.
+@pytest.mark.parametrize("host", ["", "  "], ids=["empty", "whitespace"])
+@pytest.mark.parametrize("role", ROLE_SETTINGS)
+def test_every_role_refuses_a_blank_host(tmp_path, role, host):
+    with pytest.raises(ConfigError, match="CHRIEK_HOST must not be empty"):
+        ROLE_SETTINGS[role](tmp_path, {"CHRIEK_HOST": host})
+
+
 @pytest.mark.parametrize("command", ["api", "worker"])
 def test_role_commands_stop_on_sqlite_before_opening_anything(
     tmp_path, monkeypatch, capsys, command

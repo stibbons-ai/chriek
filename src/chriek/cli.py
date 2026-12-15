@@ -101,6 +101,8 @@ def _serve(settings: Settings | WorkerSettings) -> int:
         )
     else:
         log.info("auth mode api-key: %d API keys", len(settings.api_keys))
+    host = f"[{settings.host}]" if ":" in settings.host else settings.host  # IPv6 literal
+    log.info("bind address %s:%d", host, settings.port)
     # No access log: download URLs carry their signature, a bearer credential until expiry.
     uvicorn.run(
         app,

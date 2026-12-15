@@ -31,7 +31,8 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 from PIL import Image
-from sqlalchemy import URL, Connection, Engine, create_engine, make_url, text
+from sqlalchemy import URL, Connection, Engine, Insert, Select, create_engine, make_url, text
+from sqlalchemy.orm import Session
 
 from chriek.api import create_app
 from chriek.backend import FakeBackend
@@ -386,6 +387,29 @@ def running(
     app = create_app(settings, backend=backend or FakeBackend(), clock=clock or time.time)
     with TestClient(app) as client:
         yield client
+
+
+@contextmanager
+def watch_admission(*, stale_early_count: bool = False) -> Iterator[list[str]]:
+    """Record what `JobStore.create` runs: "count <n>" for its early queued count, "insert" for
+    the admitting INSERT ... SELECT. With `stale_early_count` the early count sees an empty
+    queue, as an admission racing it would; the INSERT still counts for real. Only valid
+    while no worker queries the database (the patch is process-wide)."""
+    original = Session.scalar
+    seen: list[str] = []
+
+    def scalar(self, statement, *args, **kwargs):
+        result = original(self, statement, *args, **kwargs)
+        if isinstance(statement, Insert):
+            seen.append("insert")
+        elif isinstance(statement, Select) and "count(" in str(statement):
+            seen.append(f"count {result}")
+            return 0 if stale_early_count else result
+        return result
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Session, "scalar", scalar)
+        yield seen
 
 
 def wait_for(client: TestClient, job_id: str, statuses=TERMINAL, headers=ALICE) -> dict:

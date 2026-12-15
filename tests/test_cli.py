@@ -214,6 +214,8 @@ def test_mlx_without_extra_stops_before_opening_storage(tmp_path, monkeypatch, c
         ({"CHRIEK_MAX_UPLOAD_BYTES": "536870913"}, "CHRIEK_MAX_UPLOAD_BYTES must be between"),
         ({"CHRIEK_MAX_UPLOAD_BYTES": "huge"}, "CHRIEK_MAX_UPLOAD_BYTES must be an integer"),
         ({"CHRIEK_PORT": "70000"}, "CHRIEK_PORT must be between"),
+        ({"CHRIEK_HOST": ""}, "CHRIEK_HOST must not be empty"),
+        ({"CHRIEK_HOST": "  "}, "CHRIEK_HOST must not be empty"),
         ({"CHRIEK_PUBLIC_URL": ""}, "CHRIEK_PUBLIC_URL is required"),
         ({"CHRIEK_PUBLIC_URL": f"https://alice:{MARKER}@images.example"}, "credentials"),
         ({"CHRIEK_PUBLIC_URL": f"https://{MARKER}@images.example"}, "credentials"),
@@ -344,7 +346,7 @@ def test_mlx_without_extra_stops_before_opening_storage(tmp_path, monkeypatch, c
     ],
 )
 def test_invalid_configuration_exits_2_without_leaking_secrets(tmp_path, overrides, message):
-    # An override of None removes the variable, so nothing configured at all is covered too.
+    # An override of None removes the variable, so an unset variable is covered too.
     env = base_env(tmp_path) | overrides
     env = {name: value for name, value in env.items() if value is not None}
     output = assert_config_error(serve(env), tmp_path, message)
@@ -791,7 +793,7 @@ def test_unusable_tls_files_stop_startup_instead_of_serving_plain_http(tmp_path,
 
 
 def test_walkthrough_api_key_operator_keeps_owners_apart(tmp_path):
-    with served_process(base_env(tmp_path)) as (process, client):
+    with served_process(base_env(tmp_path) | {"CHRIEK_HOST": "localhost"}) as (process, client):
         alice_job = submit(client, headers=ALICE, prompt="alice", **SMALL)
         bob_job = submit(client, headers=BOB, prompt="bob", **SMALL)
         alice = wait_for(client, alice_job["id"], headers=ALICE)
@@ -804,6 +806,7 @@ def test_walkthrough_api_key_operator_keeps_owners_apart(tmp_path):
         assert client.get(alice["images"][0]["url"]).status_code == 200
     output = process.stdout.read()
     assert auth_mode_lines(output) == [("INFO", "api-key")], output
+    assert f" INFO chriek bind address localhost:{client.base_url.port}\n" in output, output
     assert ALICE_KEY not in output
     assert stored_owners(tmp_path) == ["alice", "bob"]
 
@@ -858,7 +861,7 @@ def test_walkthrough_proxy_operator_without_api_keys_shares_one_owner(tmp_path, 
         # The public host the proxy forwards: submit, poll and download through it.
         public = submit(client, headers=FORWARDED_HTTPS, prompt="public", **SMALL)
         forwarded = wait_for(client, public["id"], headers=FORWARDED_HTTPS)["images"][0]["url"]
-        # Links name CHRIEK_PUBLIC_URL even when a trusted proxy forwards another host and scheme.
+        # Links name CHRIEK_PUBLIC_URL whether or not FORWARDED_ALLOW_IPS trusts the proxy.
         assert forwarded.startswith(f"{client.base_url}/images/{public['id']}/0.png?"), forwarded
         path = urlsplit(forwarded)._replace(scheme="", netloc="").geturl()
         assert client.get(path, headers=FORWARDED_HTTPS).status_code == 200
