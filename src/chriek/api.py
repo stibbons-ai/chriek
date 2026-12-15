@@ -128,7 +128,8 @@ _ORIENTATION_TRANSPOSE = {
     7: Image.Transpose.TRANSVERSE,
     8: Image.Transpose.ROTATE_90,
 }
-# Pillow raises these for corrupt input while opening, loading and reading metadata.
+# Exceptions Pillow may raise for corrupt input while opening, loading and reading
+# metadata; broad on purpose, since its readers raise many types for malformed files.
 _DECODER_ERRORS = (
     UnidentifiedImageError,
     AssertionError,
@@ -876,8 +877,14 @@ def _decode_reference_png(
             # tiff:Orientation when EXIF has none); only the orientation is applied.
             # ImageOps.exif_transpose would also re-serialise the whole EXIF block.
             method = _ORIENTATION_TRANSPOSE.get(image.getexif().get(_EXIF_ORIENTATION))
-            if image.mode == "P" and image.palette is None and "transparency" in image.info:
-                # A palette PNG with tRNS but no PLTE: Image.convert() would fail on it.
+            if (
+                image.mode == "P"
+                and image.palette is None
+                and isinstance(image.info.get("transparency"), int)
+            ):
+                # A palette PNG without PLTE whose tRNS marks a single transparent index
+                # (Pillow stores it as an int): convert() fails on it (AssertionError, or
+                # AttributeError under `python -O`). A byte-string tRNS converts fine.
                 raise ValueError("PNG transparency without a palette")
             # The upload is decoded; any failure from here on is chriek's, not the input's.
             try:

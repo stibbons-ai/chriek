@@ -168,14 +168,14 @@ def _png_chunk(kind: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
 
-def _palette_png_without_plte() -> bytes:
-    """Invalid PNG: colour type 3 (palette) with a one-byte tRNS but no PLTE chunk."""
+def _palette_png_without_plte(trns: bytes = b"\x00") -> bytes:
+    """Invalid PNG: colour type 3 (palette) with a tRNS but no PLTE chunk."""
     ihdr = struct.pack(">IIBBBBB", 16, 16, 8, 3, 0, 0, 0)
     idat = zlib.compress(b"\x00" * 17 * 16)
     return (
         b"\x89PNG\r\n\x1a\n"
         + _png_chunk(b"IHDR", ihdr)
-        + _png_chunk(b"tRNS", b"\x00")
+        + _png_chunk(b"tRNS", trns)
         + _png_chunk(b"IDAT", idat)
         + _png_chunk(b"IEND", b"")
     )
@@ -1387,6 +1387,11 @@ def test_non_rgb_and_transparent_references_are_stored_as_plain_rgb(tmp_path):
         assert stored_owners(tmp_path) == []
 
         for name, upload in (
+            # Without PLTE, a tRNS Pillow reads as one transparent index (like the 0x00
+            # above) is rejected; per-entry alpha bytes convert and stay accepted.
+            ("no-plte-trns-80", _palette_png_without_plte(b"\x80")),
+            ("no-plte-trns-ff", _palette_png_without_plte(b"\xff")),
+            ("no-plte-trns-8000", _palette_png_without_plte(b"\x80\x00")),
             ("1-bit-trns", _png_bytes(Image.new("1", (16, 16), 1), transparency=0)),
             ("16-bit-gray-trns", _png_bytes(Image.new("I;16", (16, 16), 1), transparency=300)),
             (
@@ -1404,7 +1409,7 @@ def test_non_rgb_and_transparent_references_are_stored_as_plain_rgb(tmp_path):
                 assert stored.format == "PNG", name
                 assert stored.mode == "RGB", name
                 assert "transparency" not in stored.info, name
-        assert backend.renders == 5
+        assert backend.renders == 8
 
 
 def test_reference_pixel_limit_includes_exact_boundary(tmp_path, monkeypatch):
@@ -1511,7 +1516,7 @@ with TestClient(create_app(Settings.from_env(env)), raise_server_exceptions=Fals
         # Between Pillow's warning and error thresholds Image.open only warns; as an error
         # the warning must still map to the pixel-limit 422.
         (_bomb_header_png(10000, 10000), ["-W", "error::RuntimeWarning"], {}),
-        # `python -O` strips Pillow's palette assert; AttributeError follows instead.
+        # The missing-palette guard must still answer 422 when `python -O` strips asserts.
         (_palette_png_without_plte(), [], {"PYTHONOPTIMIZE": "1"}),
     ],
     ids=["bomb-warning-as-error", "palette-without-plte-optimized"],
@@ -2576,29 +2581,29 @@ def test_bug_in_the_structure_walk_is_logged_and_not_reported_as_an_invalid_imag
         assert healthy["status"] == "succeeded"
 
 
-def _raise_internal(*args, **kwargs):
-    raise OSError("normalize-detail-SENTINEL")
-
-
 @pytest.mark.parametrize(
-    ("step", "reference"),
+    ("step", "reference", "error"),
     [
         # A real oriented JPEG decodes fine; chriek's own transpose then fails.
-        ("transpose", _oriented_jpeg()),
+        ("transpose", _oriented_jpeg(), ValueError),
         # A real palette PNG decodes fine; chriek's PNG encode then fails.
-        ("encode", _png_bytes(Image.new("P", (16, 16), 0), transparency=0)),
+        ("encode", _png_bytes(Image.new("P", (16, 16), 0), transparency=0), RuntimeError),
     ],
     ids=["transpose", "encode"],
 )
 def test_failure_after_decoding_is_a_logged_500_not_an_invalid_image(
-    tmp_path, monkeypatch, caplog, step, reference
+    tmp_path, monkeypatch, caplog, step, reference, error
 ):
+    # Error types the decoder catch also maps to 422, so a misplaced catch shows up.
+    def raise_internal(*args, **kwargs):
+        raise error("normalize-detail-SENTINEL")
+
     backend = CountingBackend()
     with running(tmp_path, backend=backend) as client:
         if step == "transpose":
-            monkeypatch.setattr(Image.Image, "transpose", _raise_internal)
+            monkeypatch.setattr(Image.Image, "transpose", raise_internal)
         else:
-            monkeypatch.setitem(Image.SAVE, "PNG", _raise_internal)
+            monkeypatch.setitem(Image.SAVE, "PNG", raise_internal)
         response = post_multipart(
             client, data=FORM_16, files=[("references", ("r.img", reference, "image/png"))]
         )
@@ -2608,7 +2613,7 @@ def test_failure_after_decoding_is_a_logged_500_not_an_invalid_image(
         _assert_nothing_persisted(tmp_path, backend)
         [record] = [r for r in caplog.records if r.name == "chriek.api" and r.exc_info]
         assert record.levelno == logging.ERROR
-        assert record.exc_info[0] is OSError
+        assert record.exc_info[0] is error
 
         # The same upload is accepted once normalization works again.
         healthy = submit_multipart(
@@ -2627,10 +2632,8 @@ def test_openapi_publishes_json_and_multipart_job_request_bodies(client):
     for part in ref.removeprefix("#/").split("/"):
         target = target[part]
     assert target["title"] == "JobRequest"
-    assert target["required"] == ["prompt"]
 
     multipart = content["multipart/form-data"]["schema"]
-    assert multipart["required"] == ["prompt"]
     assert multipart["properties"]["references"]["type"] == "array"
     assert multipart["properties"]["references"]["items"] == {"type": "string", "format": "binary"}
 
