@@ -128,8 +128,8 @@ _ORIENTATION_TRANSPOSE = {
     7: Image.Transpose.TRANSVERSE,
     8: Image.Transpose.ROTATE_90,
 }
-# Pillow raises these for corrupt input. AssertionError: Image.convert() on a palette PNG
-# with tRNS but no PLTE; under `python -O` that assert is gone and AttributeError follows.
+# Exceptions Pillow may raise for corrupt input while opening, loading and reading
+# metadata; broad on purpose, since its readers raise many types for malformed files.
 _DECODER_ERRORS = (
     UnidentifiedImageError,
     AssertionError,
@@ -877,23 +877,25 @@ def _decode_reference_png(
             # tiff:Orientation when EXIF has none); only the orientation is applied.
             # ImageOps.exif_transpose would also re-serialise the whole EXIF block.
             method = _ORIENTATION_TRANSPOSE.get(image.getexif().get(_EXIF_ORIENTATION))
-            if method is not None:
-                image = image.transpose(method)
-            if image.mode.startswith("I;16"):
-                # convert() clips 16-bit samples at 255; scale them to 8 bits first.
-                image = image.point(lambda value: value / 256).convert("L")
-            rgb = image if image.mode == "RGB" else image.convert("RGB")
-            # Drop all source metadata; the PNG writer would re-emit `icc_profile` and
-            # `transparency` from `info`. EXIF (with its orientation, already applied
-            # above) and XMP are never written, so nothing rotates twice.
-            # No colour management happens: pixel values pass through, and the profile that
-            # described them is dropped (Pillow's PNG reader also refuses profiles whose
-            # decompressed size exceeds 1 MiB). Without `transparency` no tRNS chunk is
-            # written for the opaque RGB result; a 1-bit source's integer key would even
-            # make the writer raise.
-            rgb.info.clear()
-            buf = io.BytesIO()
-            rgb.save(buf, format="PNG")
+            if (
+                method is None
+                and image.mode == "P"
+                and image.palette is None
+                and isinstance(image.info.get("transparency"), int)
+            ):
+                # A palette PNG without PLTE whose tRNS marks a single transparent index
+                # (Pillow stores it as an int): convert() fails on it (AssertionError, or
+                # AttributeError under `python -O`). A byte-string tRNS converts fine.
+                # A transposed copy converts fine, so such uploads stay accepted as before.
+                raise ValueError("PNG transparency without a palette")
+            # The upload is decoded; any failure from here on is chriek's, not the input's.
+            try:
+                png = _normalize_to_png(image, method)
+            except Exception:
+                log.exception("reference image %d: normalization failed unexpectedly", index)
+                raise HTTPException(
+                    status.HTTP_500_INTERNAL_SERVER_ERROR, "internal error"
+                ) from None
     except _JpegTooComplex:
         return None, {
             "type": "value_error",
@@ -952,7 +954,28 @@ def _decode_reference_png(
             ),
             "input": None,
         }
-    return buf.getvalue(), None
+    return png, None
+
+
+def _normalize_to_png(image: Image.Image, method: Image.Transpose | None) -> bytes:
+    if method is not None:
+        image = image.transpose(method)
+    if image.mode.startswith("I;16"):
+        # convert() clips 16-bit samples at 255; scale them to 8 bits first.
+        image = image.point(lambda value: value / 256).convert("L")
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    # Drop all source metadata; the PNG writer would re-emit `icc_profile` and
+    # `transparency` from `info`. EXIF (with its orientation, already applied
+    # above) and XMP are never written, so nothing rotates twice.
+    # No colour management happens: pixel values pass through, and the profile that
+    # described them is dropped (Pillow's PNG reader also refuses profiles whose
+    # decompressed size exceeds 1 MiB). Without `transparency` no tRNS chunk is
+    # written for the opaque RGB result; a 1-bit source's integer key would even
+    # make the writer raise.
+    rgb.info.clear()
+    buf = io.BytesIO()
+    rgb.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 class _RejectedBeforeDecoding(Exception):
