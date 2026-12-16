@@ -14,6 +14,7 @@ import zlib
 from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -344,6 +345,7 @@ def create_app(
                     reference_count=len(references),
                     now=clock(),
                     max_queued=settings.limits.max_queued_jobs,
+                    queued_timeout=settings.queued_timeout_seconds,
                 )
                 if job is None:  # rejected: the cleanup below removes this upload's references
                     raise HTTPException(
@@ -381,11 +383,18 @@ def create_app(
         if job is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found")
         now = clock()
+        queued_timeout = settings.queued_timeout_seconds
+        expire = None
         if job.status == RUNNING and job.started_at < now - settings.job_timeout_seconds:
             # A stuck render can't finish the job; the poll fails it. The conditional update
             # loses to a result saved meanwhile, so the job is read again after it.
+            expire = partial(store.fail_timed_out, job.id, settings.job_timeout_seconds, now)
+        elif queued_timeout and job.status == QUEUED and job.created_at < now - queued_timeout:
+            # A job no worker claimed in time fails; a claim winning meanwhile keeps it running.
+            expire = partial(store.fail_queued_timed_out, owner, job.id, queued_timeout, now)
+        if expire is not None:
             try:
-                store.fail_timed_out(job.id, settings.job_timeout_seconds, now)
+                expire()
             except OperationalError:
                 # The row was readable: report it as read; a later poll retries the write.
                 log.exception("could not time out job %s", job.id)
