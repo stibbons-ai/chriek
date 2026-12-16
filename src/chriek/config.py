@@ -358,6 +358,8 @@ def _host(env: Mapping[str, str]) -> str:
         raise ConfigError(
             "CHRIEK_HOST must not be empty or whitespace only; unset it for 127.0.0.1"
         )
+    if host != host.strip():  # Uvicorn would fail to resolve it only after storage opened
+        raise ConfigError("CHRIEK_HOST must not have leading or trailing whitespace")
     return host
 
 

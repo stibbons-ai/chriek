@@ -216,6 +216,8 @@ def test_mlx_without_extra_stops_before_opening_storage(tmp_path, monkeypatch, c
         ({"CHRIEK_PORT": "70000"}, "CHRIEK_PORT must be between"),
         ({"CHRIEK_HOST": ""}, "CHRIEK_HOST must not be empty"),
         ({"CHRIEK_HOST": "  "}, "CHRIEK_HOST must not be empty"),
+        ({"CHRIEK_HOST": " 127.0.0.1"}, "CHRIEK_HOST must not have leading or trailing"),
+        ({"CHRIEK_HOST": "127.0.0.1 "}, "CHRIEK_HOST must not have leading or trailing"),
         ({"CHRIEK_PUBLIC_URL": ""}, "CHRIEK_PUBLIC_URL is required"),
         ({"CHRIEK_PUBLIC_URL": f"https://alice:{MARKER}@images.example"}, "credentials"),
         ({"CHRIEK_PUBLIC_URL": f"https://{MARKER}@images.example"}, "credentials"),
@@ -793,7 +795,7 @@ def test_unusable_tls_files_stop_startup_instead_of_serving_plain_http(tmp_path,
 
 
 def test_walkthrough_api_key_operator_keeps_owners_apart(tmp_path):
-    with served_process(base_env(tmp_path) | {"CHRIEK_HOST": "localhost"}) as (process, client):
+    with served_process(base_env(tmp_path) | {"CHRIEK_HOST": "127.0.0.1"}) as (process, client):
         alice_job = submit(client, headers=ALICE, prompt="alice", **SMALL)
         bob_job = submit(client, headers=BOB, prompt="bob", **SMALL)
         alice = wait_for(client, alice_job["id"], headers=ALICE)
@@ -806,7 +808,7 @@ def test_walkthrough_api_key_operator_keeps_owners_apart(tmp_path):
         assert client.get(alice["images"][0]["url"]).status_code == 200
     output = process.stdout.read()
     assert auth_mode_lines(output) == [("INFO", "api-key")], output
-    assert f" INFO chriek bind address localhost:{client.base_url.port}\n" in output, output
+    assert f" INFO chriek bind address 127.0.0.1:{client.base_url.port}\n" in output, output
     assert ALICE_KEY not in output
     assert stored_owners(tmp_path) == ["alice", "bob"]
 
