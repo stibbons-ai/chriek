@@ -558,12 +558,15 @@ def test_worker_role_reads_its_backend_and_listener():
     assert (settings.host, settings.port) == ("0.0.0.0", 9123)  # noqa: S104
 
 
+ROLE_ENV = {
+    "serve": base_env,
+    "api": config_api_env,
+    "worker": lambda _tmp: SHARED | {"CHRIEK_WORKER_TOKEN": WORKER_TOKEN},
+}
 ROLE_SETTINGS = {
-    "serve": lambda tmp_path, env: Settings.from_env(base_env(tmp_path) | env, Role.HOME),
-    "api": lambda tmp_path, env: Settings.from_env(config_api_env(tmp_path, **env), Role.API),
-    "worker": lambda _tmp, env: WorkerSettings.from_env(
-        SHARED | {"CHRIEK_WORKER_TOKEN": WORKER_TOKEN} | env
-    ),
+    "serve": lambda tmp_path, env: Settings.from_env(ROLE_ENV["serve"](tmp_path) | env, Role.HOME),
+    "api": lambda tmp_path, env: Settings.from_env(ROLE_ENV["api"](tmp_path) | env, Role.API),
+    "worker": lambda tmp_path, env: WorkerSettings.from_env(ROLE_ENV["worker"](tmp_path) | env),
 }
 
 
