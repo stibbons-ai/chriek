@@ -573,6 +573,14 @@ uv sync --locked && uv run --locked pre-commit run jscpd --all-files && uv run r
 
 The TLS tests generate throwaway certificates with the `openssl` command, so it must be on `PATH` (OpenSSL or LibreSSL).
 
+To run the tests against disposable Postgres or S3 test services (`CHRIEK_TEST_POSTGRES_URL`, `CHRIEK_TEST_S3_URL`, see `tests/conftest.py`), start pytest through the preflight, which takes the same arguments:
+
+```sh
+uv run python scripts/pytest_checked.py -x tests/test_queue_cap.py
+```
+
+It probes each configured service as CI does (Postgres with `pg_isready` from the PostgreSQL client tools, S3 with `curl` against the endpoint's `/health`), so those tools must be on `PATH` for the services you configure. Services still starting get about 30 seconds. If a setting is empty or invalid, its tool is missing or its service is not ready, it prints one line per failing service, without credentials, and exits 1 without running pytest; otherwise pytest's exit status is the result. With neither setting, it just runs pytest. Readiness is checked once at startup; credentials and bucket access are not.
+
 Application tests drive chriek through its HTTP API and the installed `chriek` command, with the fake backend. Some check what HTTP can't reach directly: they parse configuration, call the job store, inject store write failures, pause one store's commit while another admits a job, or open the database to read back stored jobs and their owners; SQLite-only ones read its indexes, hold its write lock from another connection, or prepare a database file without a newer index; direct store, worker, app and `chriek.storage` checks cover where storage privacy must hold without the CLI. Another user's ownership is simulated by patching `os.stat`/`os.lstat`, so the suite runs as one user. Proxy tests use chriek's internal shared-owner name to check the owner stored for proxy-mode jobs and that no API key name can own them. Some installed-command tests send raw HTTP requests over a socket for `Host` headers an HTTP client won't send. `tests/test_dependency_audit.py` checks the dependency-audit gate's boundaries offline: injected pip-audit reports, and the real pinned pip-audit with only its HTTP transport answering canned PyPI responses.
 
 The suite runs on SQLite by default. To run it against Postgres as CI does, point `CHRIEK_TEST_POSTGRES_URL` at a disposable server with a superuser (or a role allowed to create databases). Each test creates its own `chriek_test_<random>` database and drops it afterwards; the fixtures drop no other database. Tests marked `sqlite` (in-memory, file-path, SQLite file privacy, write-lock, index-catalog and pre-Postgres schema behaviour) stay on SQLite. Postgres-only cases (a server-dropped connection during a render, client-encoding overrides and a stricter isolation default) are skipped on SQLite. With Docker:
