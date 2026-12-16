@@ -10,6 +10,9 @@ import pytest
 import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "dependency-audit.yml"
+# Exact commands: any appended masking (`|| true`, `; exit 0`) would turn a failure green.
+AUDIT_RUN = "python3 scripts/dependency_alert.py audit"
+NOTIFY_RUN = 'python3 scripts/dependency_alert.py notify --kind "$KIND"'
 
 
 @pytest.fixture(scope="module")
@@ -32,8 +35,8 @@ def expression(value: str, pattern: str) -> re.Match[str]:
 
 
 def step_running(job: dict, command: str) -> dict:
-    script = f"scripts/dependency_alert.py {command}"
-    (step,) = [s for s in job["steps"] if script in s.get("run", "")]
+    (step,) = [s for s in job["steps"] if "scripts/dependency_alert.py" in s.get("run", "")]
+    assert step["run"] == command
     return step
 
 
@@ -53,24 +56,30 @@ def test_only_notify_can_write_issues_with_the_built_in_token(workflow: dict) ->
     assert jobs["notify"]["permissions"] == {"contents": "read", "issues": "write"}
     assert not [s for s in strings(workflow) if "secrets." in s]
     assert not [s for s in strings(jobs["audit"]) if "github.token" in s]
+    assert step_running(jobs["notify"], NOTIFY_RUN)["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
+    checkouts = [
+        step
+        for job in jobs.values()
+        for step in job["steps"]
+        if step.get("uses", "").startswith("actions/checkout@")
+    ]
+    assert checkouts
+    assert all((s.get("with") or {}).get("persist-credentials") is False for s in checkouts)
 
 
-def test_notify_runs_only_after_a_failed_audit(workflow: dict) -> None:
+def test_notify_runs_after_every_failed_audit(workflow: dict) -> None:
     notify = workflow["jobs"]["notify"]
     assert notify["needs"] == "audit"
-    condition = notify["if"].removeprefix("${{").removesuffix("}}")
-    # Further `&&` clauses may narrow it; nothing may widen it beyond a failed audit.
-    assert condition.split("&&")[0].strip() == "failure()"
-    assert "||" not in condition
+    # Exactly failure(): any narrowing (e.g. on a nonempty kind) drops setup and timeout alerts.
+    assert notify["if"].removeprefix("${{").removesuffix("}}").strip() == "failure()"
 
 
 def test_the_audit_verdict_reaches_the_notifier(workflow: dict) -> None:
     audit, notify = workflow["jobs"]["audit"], workflow["jobs"]["notify"]
-    notify_step = step_running(notify, "notify")
-    variable = re.search(r'--kind "\$(\w+)"', notify_step["run"]).group(1)
-    output = expression(notify_step["env"][variable], r"needs\.audit\.outputs\.([\w-]+)").group(1)
+    kind = step_running(notify, NOTIFY_RUN)["env"]["KIND"]
+    output = expression(kind, r"needs\.audit\.outputs\.([\w-]+)").group(1)
     step_id = expression(audit["outputs"][output], r"steps\.([\w-]+)\.outputs\.kind").group(1)
-    assert step_running(audit, "audit").get("id") == step_id
+    assert step_running(audit, AUDIT_RUN).get("id") == step_id
 
 
 def test_notify_serializes_without_canceling_queued_alerts(workflow: dict) -> None:

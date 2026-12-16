@@ -273,6 +273,17 @@ def test_an_older_overlapping_run_never_overwrites_a_newer_alert(github: FakeGit
     assert github.comments == {}
 
 
+def test_of_several_open_alerts_only_the_newest_is_updated(github: FakeGitHub) -> None:
+    older, newer = github.owned(run=3), github.owned(run=4)
+    snapshot = json.dumps(older)
+    assert notify(github, "vulnerable", run=5) == 0
+    assert len(github.issues) == 2
+    assert json.dumps(older) == snapshot
+    assert newer["body"].startswith(MARKER.format(run=5, attempt=1))
+    assert run_url(5) in newer["body"]
+    assert github.comments == {newer["number"]: [f"Failed again: {run_url(5)}"]}
+
+
 def test_alert_is_found_beyond_the_first_page(github: FakeGitHub) -> None:
     for _ in range(5):
         github.add(HUMAN, "unrelated")
