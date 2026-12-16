@@ -57,6 +57,8 @@ class World:
         script.write_text(
             "#!/bin/sh\n"
             f'echo "$*" >> "{self.root}/{tool}.log"\n'
+            '[ -z "${CHRIEK_TEST_POSTGRES_URL+x}${CHRIEK_TEST_S3_URL+x}" ] || '
+            f'touch "{self.root}/{tool}.leak"\n'
             f'echo {PROBE_OUTPUT} "$*"; echo {PROBE_OUTPUT} "$*" >&2\n'
             + ("exec sleep 60\n" if hang else "")
             + f'n=$(wc -l < "{self.root}/{tool}.log")\n'
@@ -97,6 +99,7 @@ class World:
             assert PROBE_OUTPUT not in text
         for tool in ("pg_isready", "curl"):
             assert all(SECRET not in c and "AKSENTINEL" not in c for c in self.calls(tool))
+            assert not (self.root / f"{tool}.leak").exists(), f"{tool} saw a CHRIEK_TEST_ URL"
         return result
 
 
@@ -133,6 +136,18 @@ def test_probes_exactly_the_configured_services_then_runs_pytest(
     assert world.calls("pg_isready") == pg_calls
     assert world.calls("curl") == curl_calls
     assert world.runs() == 1
+
+
+def test_probes_get_no_test_urls_but_pytest_gets_them_unchanged(world):
+    (world.target / "test_env.py").write_text(
+        "import os\n\n\ndef test_env():\n"
+        f"    assert os.environ['CHRIEK_TEST_POSTGRES_URL'] == {POSTGRES!r}\n"
+        f"    assert os.environ['CHRIEK_TEST_S3_URL'] == {S3!r}\n"
+    )
+    settings = {"CHRIEK_TEST_POSTGRES_URL": POSTGRES, "CHRIEK_TEST_S3_URL": S3}
+    result = world.run(settings, "test_env.py", "-p", "no:cacheprovider")
+    assert result.returncode == 0
+    assert len(world.calls("pg_isready")) == len(world.calls("curl")) == 1
 
 
 def test_postgres_host_and_port_may_come_from_the_query(world):

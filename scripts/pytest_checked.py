@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
+SETTINGS = ("CHRIEK_TEST_POSTGRES_URL", "CHRIEK_TEST_S3_URL")
 TOTAL_WAIT = 30.0
 PROBE_TIMEOUT = 5.0
 RETRY_INTERVAL = 1.0
@@ -86,7 +87,7 @@ def s3_probe(value: str) -> Probe:
     )
 
 
-def attempt(probe: Probe, deadline: float) -> str | None:
+def attempt(probe: Probe, deadline: float, env: dict[str, str]) -> str | None:
     """None if the service is ready, else why not. Raises OSError if the tool cannot run."""
     # At least 1s: `pg_isready -t 0` waits forever.
     timeout = max(1, math.ceil(min(PROBE_TIMEOUT, deadline - time.monotonic())))
@@ -95,6 +96,7 @@ def attempt(probe: Probe, deadline: float) -> str | None:
         # Output is discarded unread: it may echo connection details.
         status = subprocess.run(  # noqa: S603
             command,
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -110,10 +112,7 @@ def check() -> list[str]:
     """One diagnostic per configured service that is invalid, unprobeable or not ready."""
     failures = []
     pending: dict[Probe, str | None] = {}  # each probe's last failure
-    for setting, parse in (
-        ("CHRIEK_TEST_POSTGRES_URL", postgres_probe),
-        ("CHRIEK_TEST_S3_URL", s3_probe),
-    ):
+    for setting, parse in zip(SETTINGS, (postgres_probe, s3_probe), strict=True):
         value = os.environ.get(setting)
         if value is None:
             continue
@@ -125,11 +124,13 @@ def check() -> list[str]:
         except ValueError as error:
             failures.append(f"{setting} {error}")
 
+    # Probes need no credentials, so they never see the settings that carry them.
+    env = {k: v for k, v in os.environ.items() if k not in SETTINGS} if pending else {}
     deadline = time.monotonic() + TOTAL_WAIT
     while True:
         for probe in list(pending):
             try:
-                pending[probe] = attempt(probe, deadline)
+                pending[probe] = attempt(probe, deadline, env)
             except OSError:
                 failures.append(
                     f"{probe.setting}: cannot run {probe.tool}; install it or unset "
