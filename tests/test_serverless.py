@@ -458,7 +458,7 @@ def test_dispatch_after_a_claim_warns_on_a_5xx_but_not_on_a_timeout(
 
 
 @pytest.mark.parametrize("path", ["/hooks/run/", "/hooks/run"])
-def test_dispatch_posts_to_the_configured_path_verbatim(path):
+def test_dispatch_posts_to_the_configured_path_verbatim(tmp_path, path):
     paths: list[bytes] = []
     recorder = FastAPI()
 
@@ -469,7 +469,9 @@ def test_dispatch_posts_to_the_configured_path_verbatim(path):
 
     store = RecordingStore(queued=True)
     with serving(recorder) as base:
-        settings = Dispatch(f"{base}{path}", WORKER_TOKEN, {}, timeout_seconds=5)
+        env = config_api_env(tmp_path, CHRIEK_DISPATCH_URL=f"{base}{path}")
+        settings = Settings.from_env(env, Role.API).dispatch
+        assert settings is not None
         dispatch_module.dispatch(settings, store, "job-1", lambda: 0.0)
     assert (paths, store.errors) == ([path.encode()], [])
 
