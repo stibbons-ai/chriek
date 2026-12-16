@@ -9,11 +9,12 @@ If any configured service is invalid, missing its probe tool or not ready, this 
 one line per failing service and pytest does not run; otherwise it replaces itself with
 `python -m pytest [pytest arguments]`, so pytest's exit status is the result.
 
-Diagnostics name only the setting, host and port: never credentials, URLs or probe output.
+Diagnostics never include credentials, URLs or probe output.
 """
 
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -40,6 +41,10 @@ class Probe:
 
 
 def postgres_probe(value: str) -> Probe:
+    # Mirrors src/chriek/config.py:_database: a raw `@` outside the authority makes the parser
+    # split the password into host or database names, which the probe would receive and print.
+    if value.count("@") > 1 or re.search(r"://[^/?]*[/?].*@", value, re.DOTALL):
+        raise ValueError("must percent-encode every @ as %40, except the one before the host")
     try:
         url = make_url(value)
     except ArgumentError, ValueError:
@@ -52,6 +57,8 @@ def postgres_probe(value: str) -> Probe:
     except ArgumentError, ValueError:
         raise ValueError("is not a database URL") from None
     host, port, user = (str(params.get(key) or "") for key in ("host", "port", "user"))
+    if "\0" in host + port + user:  # subprocess cannot pass NUL in an argument
+        raise ValueError("must not contain NUL characters (also as %00) in its user, host or port")
     args = [*(["-h", host] if host else []), *(["-p", port] if port else [])]
     if user:
         args += ["-U", user]

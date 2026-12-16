@@ -122,6 +122,16 @@ def world(tmp_path: Path) -> World:
         ),
         ({"CHRIEK_TEST_S3_URL": S3}, [], ["-fsS --max-time 1 http://127.0.0.1:59000/health"]),
         (
+            {"CHRIEK_TEST_S3_URL": f"https://AKSENTINEL:{SECRET}@127.0.0.1:59443/chriek-test"},
+            [],
+            ["-fsS --max-time 1 https://127.0.0.1:59443/health"],
+        ),
+        (
+            {"CHRIEK_TEST_POSTGRES_URL": f"postgresql://chriek:{SECRET}%40x@127.0.0.1:55432/db"},
+            ["-q -h 127.0.0.1 -p 55432 -U chriek -t 1"],
+            [],
+        ),
+        (
             {"CHRIEK_TEST_POSTGRES_URL": POSTGRES, "CHRIEK_TEST_S3_URL": S3},
             ["-q -h 127.0.0.1 -p 55432 -U chriek -t 1"],
             ["-fsS --max-time 1 http://127.0.0.1:59000/health"],
@@ -214,6 +224,21 @@ def test_reports_every_unavailable_service_and_skips_pytest(world):
     assert world.runs() == 0
 
 
+def test_reports_invalid_postgres_and_unavailable_s3_together(world):
+    world.fake("curl", fails=1000)
+    result = world.run({"CHRIEK_TEST_POSTGRES_URL": "", "CHRIEK_TEST_S3_URL": S3})
+    assert result.returncode == 1
+    assert result.stderr.splitlines() == [
+        "pytest not started: CHRIEK_TEST_POSTGRES_URL is set but empty: set it to a service URL "
+        "or unset it",
+        "pytest not started: CHRIEK_TEST_S3_URL: S3 at 127.0.0.1:59000 not ready within 2s "
+        "(curl exit status 2); start it, or unset CHRIEK_TEST_S3_URL to test without it",
+    ]
+    assert world.calls("curl")
+    assert world.calls("pg_isready") == []
+    assert world.runs() == 0
+
+
 def test_a_hanging_probe_is_cut_off_within_the_wait(world):
     world.fake("pg_isready", hang=True)
     start = time.monotonic()
@@ -238,6 +263,22 @@ def test_a_hanging_probe_is_cut_off_within_the_wait(world):
         (
             {"CHRIEK_TEST_POSTGRES_URL": f"postgresql://u:{SECRET}@h:notaport/db"},
             "CHRIEK_TEST_POSTGRES_URL is not a database URL",
+        ),
+        *(
+            (
+                {"CHRIEK_TEST_POSTGRES_URL": url},
+                "CHRIEK_TEST_POSTGRES_URL must percent-encode every @ as %40, except the one "
+                "before the host",
+            )
+            for url in (
+                f"postgresql://u:pw@{SECRET}@127.0.0.1:55432/db",
+                f"postgresql://u:pw/{SECRET}@127.0.0.1:55432/db",
+            )
+        ),
+        (
+            {"CHRIEK_TEST_POSTGRES_URL": f"postgresql://u%00x:{SECRET}@127.0.0.1:55432/db"},
+            "CHRIEK_TEST_POSTGRES_URL must not contain NUL characters (also as %00) in its user, "
+            "host or port",
         ),
         (
             {"CHRIEK_TEST_S3_URL": ""},
