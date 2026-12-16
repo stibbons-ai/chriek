@@ -150,9 +150,20 @@ def test_probes_get_no_test_urls_but_pytest_gets_them_unchanged(world):
     assert len(world.calls("pg_isready")) == len(world.calls("curl")) == 1
 
 
-def test_postgres_host_and_port_may_come_from_the_query(world):
-    world.run({"CHRIEK_TEST_POSTGRES_URL": "postgresql:///db?host=/tmp/socket&port=6000"})
-    assert world.calls("pg_isready") == ["-q -h /tmp/socket -p 6000 -t 1"]
+@pytest.mark.parametrize(
+    ("query", "args", "endpoint"),
+    [
+        ("host=/run/pg&port=6000", "-h /run/pg -p 6000", "/run/pg:6000"),
+        ("host=127.0.0.1:55433", "-h 127.0.0.1 -p 55433", "127.0.0.1:55433"),
+        ("host=h1:5432&host=h2:5433", "-h h1,h2 -p 5432,5433", "h1,h2:5432,5433"),
+    ],
+)
+def test_postgres_host_and_port_may_come_from_the_query(world, query, args, endpoint):
+    result = world.run({"CHRIEK_TEST_POSTGRES_URL": f"postgresql://chriek:{SECRET}@/db?{query}"})
+    assert result.returncode == 0, result.stderr
+    assert world.calls("pg_isready") == [f"-q {args} -U chriek -t 1"]
+    assert f"PostgreSQL at {endpoint} is ready" in result.stderr
+    assert world.runs() == 1
 
 
 def test_pytest_arguments_and_exit_status_pass_through_unchanged(world):
@@ -233,8 +244,28 @@ def test_a_hanging_probe_is_cut_off_within_the_wait(world):
             "CHRIEK_TEST_S3_URL is set but empty: set it to a service URL or unset it",
         ),
         (
-            {"CHRIEK_TEST_S3_URL": f"http://AKSENTINEL:{SECRET}@127.0.0.1/chriek-test"},
-            "CHRIEK_TEST_S3_URL is not an http(s)://ACCESS_KEY:SECRET@host:port/bucket URL",
+            {
+                "CHRIEK_TEST_POSTGRES_URL": (
+                    f"postgresql://u:{SECRET}@/db?host=h1&host=h2&port=1&port=2&port=3"
+                )
+            },
+            "CHRIEK_TEST_POSTGRES_URL is not a database URL",
+        ),
+        *(
+            (
+                {"CHRIEK_TEST_S3_URL": url},
+                "CHRIEK_TEST_S3_URL is not an http(s)://ACCESS_KEY:SECRET@host:port/bucket URL",
+            )
+            for url in (
+                f"http://AKSENTINEL:{SECRET}@127.0.0.1/chriek-test",
+                f"ftp://AKSENTINEL:{SECRET}@127.0.0.1:59000/chriek-test",
+                "http://127.0.0.1:59000/chriek-test",
+                "http://AKSENTINEL@127.0.0.1:59000/chriek-test",
+                f"http://AKSENTINEL:{SECRET}@127.0.0.1:59000/",
+                f"http://AKSENTINEL:{SECRET}@:59000/chriek-test",
+                f"http://AKSENTINEL:{SECRET}@127.0.0.1:notaport/chriek-test",
+                f"http://AKSENTINEL:se\uff03{SECRET}@127.0.0.1:59000/chriek-test",
+            )
         ),
     ],
 )

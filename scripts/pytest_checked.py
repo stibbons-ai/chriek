@@ -46,12 +46,15 @@ def postgres_probe(value: str) -> Probe:
         raise ValueError("is not a database URL") from None
     if url.get_backend_name() != "postgresql":
         raise ValueError("is not a postgresql:// URL")
-    # libpq also takes the host or port from the query (e.g. a Unix socket directory).
-    host = url.host or ",".join(url.normalized_query.get("host", ()))
-    port = url.port or ",".join(url.normalized_query.get("port", ()))
-    args = [*(["-h", host] if host else []), *(["-p", str(port)] if port else [])]
-    if url.username:
-        args += ["-U", url.username]
+    try:
+        # The dialect's connect arguments, as the test engine gets them (query hosts, host:port).
+        params = url.get_dialect()().create_connect_args(url)[1]
+    except ArgumentError, ValueError:
+        raise ValueError("is not a database URL") from None
+    host, port, user = (str(params.get(key) or "") for key in ("host", "port", "user"))
+    args = [*(["-h", host] if host else []), *(["-p", port] if port else [])]
+    if user:
+        args += ["-U", user]
     return Probe(
         "CHRIEK_TEST_POSTGRES_URL",
         "PostgreSQL",
@@ -62,11 +65,12 @@ def postgres_probe(value: str) -> Probe:
 
 
 def s3_probe(value: str) -> Probe:
-    parts = urlsplit(value)
+    invalid = ValueError("is not an http(s)://ACCESS_KEY:SECRET@host:port/bucket URL")
     try:
+        parts = urlsplit(value)
         port = parts.port
     except ValueError:
-        port = None
+        raise invalid from None  # the parser's message may quote the credentials
     if not (
         parts.scheme in ("http", "https")
         and parts.hostname
@@ -75,7 +79,7 @@ def s3_probe(value: str) -> Probe:
         and parts.password
         and parts.path.strip("/")
     ):
-        raise ValueError("is not an http(s)://ACCESS_KEY:SECRET@host:port/bucket URL")
+        raise invalid
     # The origin tests/conftest.py gives the S3 client, without credentials or bucket.
     origin = f"{parts.scheme}://{parts.hostname}:{port}"
     return Probe(
