@@ -1,0 +1,53 @@
+name: Dependency audit
+
+# The CI dependency audit, daily on the default branch: advisories published against an
+# unchanged lock surface without waiting for the next PR or push. Failures open or update one
+# issue (scripts/dependency_alert.py); the run stays failed either way.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+
+permissions: {}
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      kind: ${{ steps.audit.outputs.kind }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - id: audit
+        run: python3 scripts/dependency_alert.py audit
+
+  # Only this job can write issues. It runs whenever the audit job failed, including before
+  # the audit step (empty kind); its own failure shows as a second failed job.
+  notify:
+    needs: audit
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    # Serializes alert updates repository-wide; up to 100 queue, later ones are canceled.
+    # Queue order is not run order: the notifier itself ignores runs older than the alert.
+    concurrency:
+      group: dependency-audit-alert
+      queue: max
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 scripts/dependency_alert.py notify --kind "$KIND"
+        env:
+          KIND: ${{ needs.audit.outputs.kind }}
+          GITHUB_TOKEN: ${{ github.token }}
