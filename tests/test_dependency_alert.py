@@ -57,6 +57,8 @@ def run_audit(tmp_path: Path, uv_script: str | None) -> tuple[int, str, str]:
             'echo "DEPENDENCY AUDIT ERROR (operational, nothing proven): x" >&2\nexit 2\n',
             "operational",
         ),
+        # The vulnerable verdict line with a non-1 exit (crashed after printing it): not proof.
+        ('echo "DEPENDENCY AUDIT FAILED: 1 known vulnerabilities" >&2\nexit 2\n', "operational"),
         # Exit 1 without the gate's verdict (a crash before main, a launcher error): not proof.
         ('echo "Traceback: ModuleNotFoundError" >&2\nexit 1\n', "operational"),
         # Exit 0 without the pass verdict proves nothing either.
