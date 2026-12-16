@@ -583,6 +583,42 @@ def test_every_role_refuses_a_blank_host(tmp_path, role, host):
         ROLE_SETTINGS[role](tmp_path, {"CHRIEK_HOST": host})
 
 
+# Uvicorn resolves the host only after the app has opened storage: refuse it up front.
+@pytest.mark.parametrize("host", [" 127.0.0.1", "127.0.0.1 ", "\tlocalhost", "::1\n"])
+@pytest.mark.parametrize("role", ROLE_SETTINGS)
+def test_every_role_refuses_a_padded_host(tmp_path, role, host):
+    with pytest.raises(ConfigError, match="CHRIEK_HOST must not have leading or trailing"):
+        ROLE_SETTINGS[role](tmp_path, {"CHRIEK_HOST": host})
+
+
+@pytest.mark.parametrize("host", ["img-host.example", "192.0.2.10", "::1", "fe80::1"])
+@pytest.mark.parametrize("role", ROLE_SETTINGS)
+def test_every_role_keeps_a_valid_host_verbatim(tmp_path, role, host):
+    assert ROLE_SETTINGS[role](tmp_path, {"CHRIEK_HOST": host}).host == host
+
+
+@pytest.mark.parametrize("role", ROLE_SETTINGS)
+def test_every_role_logs_an_ipv6_bind_address_in_brackets(tmp_path, monkeypatch, caplog, role):
+    for name in [name for name in os.environ if name.upper().startswith("CHRIEK_")]:
+        monkeypatch.delenv(name)
+    for name, value in (
+        ROLE_ENV[role](tmp_path) | {"CHRIEK_HOST": "::1", "CHRIEK_PORT": "9125"}
+    ).items():
+        monkeypatch.setenv(name, value)
+    app = FastAPI()
+    for name in ("create_app", "create_worker_app"):  # each opens the database and the bucket
+        monkeypatch.setattr(cli_module, name, lambda *_: app)
+    served: list[tuple[FastAPI, dict]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: served.append((app, kw)))
+    caplog.set_level(logging.INFO, logger="chriek")
+
+    assert main([role]) == 0
+    assert "bind address [::1]:9125" in [r.getMessage() for r in caplog.records]
+    [(served_app, listener)] = served
+    assert served_app is app
+    assert (listener["host"], listener["port"]) == ("::1", 9125)
+
+
 @pytest.mark.parametrize("command", ["api", "worker"])
 def test_role_commands_stop_on_sqlite_before_opening_anything(
     tmp_path, monkeypatch, capsys, command
