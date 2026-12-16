@@ -1417,15 +1417,19 @@ def test_non_rgb_and_transparent_references_are_stored_as_plain_rgb(tmp_path):
         assert backend.renders == 8
 
 
-@pytest.mark.parametrize("orientation", range(1, 9))
+@pytest.mark.parametrize(
+    ("orientation", "trns"),
+    # b"\xff\x00" is Pillow's integer transparent index 1; checked untransposed only.
+    [(orientation, b"\x00") for orientation in range(1, 9)] + [(1, b"\xff\x00")],
+)
 def test_exif_orientation_keeps_legacy_outcome_for_palette_png_without_plte(
-    client, tmp_path, orientation
+    client, tmp_path, orientation, trns
 ):
     # Before the decode/transform split, a transposed copy converted fine while an
     # untransposed one failed; both outcomes stay as they were.
     exif = Image.Exif()
     exif[0x0112] = orientation
-    upload = _palette_png_without_plte(size=(24, 16), exif=exif.tobytes()[6:])
+    upload = _palette_png_without_plte(trns, size=(24, 16), exif=exif.tobytes()[6:])
     files = [("references", ("no-plte.png", upload, "image/png"))]
     if orientation == 1:
         resp = post_multipart(client, data=FORM_16, files=files)
