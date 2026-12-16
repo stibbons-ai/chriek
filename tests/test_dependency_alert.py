@@ -287,14 +287,15 @@ def test_lookalikes_are_never_touched(github: FakeGitHub) -> None:
     lookalikes = [
         github.add(HUMAN, marker),  # forged marker, wrong author
         github.add({"login": "github-actions[bot]", "type": "User"}, marker),
+        github.add({"login": "dependabot[bot]", "type": "Bot"}, marker),  # another GitHub App
         github.add(BOT, "another workflow's issue"),
         github.add(BOT, "quoted later:\n" + marker),
         github.add(BOT, marker, pull_request={"url": "x"}),  # a pull request, not an issue
     ]
     snapshot = json.dumps(lookalikes)
     assert notify(github, "vulnerable", run=2) == 0
-    assert json.dumps(github.issues[:5]) == snapshot
-    assert len(github.issues) == 6
+    assert json.dumps(github.issues[:6]) == snapshot
+    assert len(github.issues) == 7
     assert github.comments == {}
 
 
