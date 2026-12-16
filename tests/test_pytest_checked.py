@@ -189,10 +189,22 @@ def test_pytest_arguments_and_exit_status_pass_through_unchanged(world):
 
 def test_default_timings_start_pytest_when_services_are_ready(world):
     settings = {"CHRIEK_TEST_POSTGRES_URL": POSTGRES, "CHRIEK_TEST_S3_URL": S3}
+    start = time.monotonic()
     result = world.run(settings, fast=False)
+    assert time.monotonic() - start < 10
     assert result.returncode == 0, result.stderr
     assert "1 passed, 1 deselected" in result.stdout
     assert world.calls("pg_isready") == ["-q -h 127.0.0.1 -p 55432 -U chriek -t 5"]
+    assert world.runs() == 1
+
+
+def test_default_timings_start_pytest_promptly_without_services(world):
+    start = time.monotonic()
+    result = world.run({}, fast=False)
+    assert time.monotonic() - start < 10
+    assert result.returncode == 0, result.stderr
+    assert "1 passed, 1 deselected" in result.stdout
+    assert world.calls("pg_isready") == world.calls("curl") == []
     assert world.runs() == 1
 
 
@@ -262,6 +274,10 @@ def test_a_hanging_probe_is_cut_off_within_the_wait(world):
         ),
         (
             {"CHRIEK_TEST_POSTGRES_URL": f"postgresql://u:{SECRET}@h:notaport/db"},
+            "CHRIEK_TEST_POSTGRES_URL is not a database URL",
+        ),
+        (
+            {"CHRIEK_TEST_POSTGRES_URL": f"not a url {SECRET}"},
             "CHRIEK_TEST_POSTGRES_URL is not a database URL",
         ),
         *(
