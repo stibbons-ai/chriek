@@ -76,12 +76,13 @@ def dispatch(settings: Dispatch, store: JobStore, job_id: str, clock: Callable[[
     if failed:
         log.error("dispatching job %s failed: %s; the job failed", job_id, reason)
         return
-    # A worker claimed it meanwhile. A synchronous endpoint still rendering at the timeout is
-    # expected; any other failure, such as a 5xx for a result the worker could not save, may
-    # need an operator.
+    # The job left `queued` meanwhile: a worker claimed it, or queued expiry failed it. A
+    # synchronous endpoint still rendering at the timeout is expected; any other failure, such
+    # as a 5xx for a result the worker could not save, may need an operator.
     log.log(
         logging.INFO if timed_out else logging.WARNING,
-        "dispatching job %s got no 2xx answer (%s) after a worker claimed it; its state stands",
+        "dispatching job %s got no 2xx answer (%s), but the job was no longer queued; "
+        "its state stands",
         job_id,
         reason,
     )

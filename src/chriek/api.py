@@ -510,7 +510,8 @@ def create_worker_app(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found")
         job_id = str(job_uuid)
         with rendering:
-            # Only a queued job is claimed: duplicates and failed dispatches render nothing.
+            # Only a queued job is claimed: duplicates, failed dispatches and expired jobs
+            # render nothing.
             job = store.claim(job_id, clock())
             if job is not None:
                 try:
