@@ -161,9 +161,11 @@ class JobStore:
         Reference rows join the admitting transaction, so a visible queued job always has its
         full ordered association.
 
-        Raises `CommitOutcomeUnknown` when the COMMIT call or the session exit after it fails
-        (for example a lost connection, or any BaseException): the job may or may not have
-        been committed. Any other exception means nothing was committed.
+        Raises `CommitOutcomeUnknown` when the admitting COMMIT call or the session exit after
+        it fails (for example a lost connection, or any BaseException): the job may or may not
+        have been committed. Any other exception means the job was not inserted; the rejection
+        path's own COMMIT may still have kept the expiry, even if it or the session exit after
+        it raised.
         """
         jobs = Job.__table__
         owner_queued = (jobs.c.owner == owner, jobs.c.status == QUEUED)

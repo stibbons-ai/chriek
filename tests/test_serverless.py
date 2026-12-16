@@ -384,6 +384,9 @@ def dispatch_raising(monkeypatch, error: Exception, store: RecordingStore) -> No
     dispatch_module.dispatch(settings, store, "job-1", lambda: 0.0)
 
 
+NO_LONGER_QUEUED = "but the job was no longer queued; its state stands"
+
+
 def assert_no_dispatch_secrets(text: str) -> None:
     for secret in ("SENTINEL", PROVIDER_TOKEN, WORKER_TOKEN):
         assert secret not in text
@@ -444,16 +447,16 @@ def test_dispatch_names_the_transport_error_class_and_nothing_secret(
     ],
     ids=["5xx", "timeout", "reset"],
 )
-def test_dispatch_after_a_claim_warns_on_a_5xx_but_not_on_a_timeout(
+def test_dispatch_to_a_job_no_longer_queued_warns_on_a_5xx_but_not_on_a_timeout(
     monkeypatch, caplog, error, level
 ):
     caplog.set_level(logging.INFO)
     store = RecordingStore(queued=False)
     dispatch_raising(monkeypatch, error, store)
-    assert len(store.errors) == 1  # the conditional failure found the job claimed
+    assert len(store.errors) == 1  # the conditional failure found the job no longer queued
     [record] = [r for r in caplog.records if r.name == dispatch_module.__name__]
     assert record.levelno == level
-    assert "after a worker claimed it; its state stands" in record.getMessage()
+    assert NO_LONGER_QUEUED in record.getMessage()
     assert_no_dispatch_secrets(caplog.text)
 
 
@@ -1259,6 +1262,7 @@ def test_delivery_failure_after_the_worker_ran_keeps_its_result(tmp_path, caplog
     [record] = [r for r in caplog.records if r.name == dispatch_module.__name__]
     assert record.levelno == logging.WARNING
     assert "answered HTTP 502" in record.getMessage()
+    assert NO_LONGER_QUEUED in record.getMessage()
     assert_no_dispatch_secrets(caplog.text)
 
 
@@ -1359,9 +1363,28 @@ def test_api_role_queued_timeout_defaults_to_900_and_is_configurable(tmp_path):
     assert Settings.from_env(config_api_env(tmp_path), Role.API).queued_timeout_seconds == 900
     configured = config_api_env(tmp_path, CHRIEK_QUEUED_TIMEOUT_SECONDS="60")
     assert Settings.from_env(configured, Role.API).queued_timeout_seconds == 60
+    maximum = config_api_env(tmp_path, CHRIEK_QUEUED_TIMEOUT_SECONDS="604800")
+    assert Settings.from_env(maximum, Role.API).queued_timeout_seconds == 604800
+    above = config_api_env(tmp_path, CHRIEK_QUEUED_TIMEOUT_SECONDS="604801")
+    with pytest.raises(ConfigError, match="CHRIEK_QUEUED_TIMEOUT_SECONDS must be between"):
+        Settings.from_env(above, Role.API)
 
 
-@pytest.mark.parametrize("raw", ["0", "-1", "1.5"])
+def test_api_command_starts_with_the_maximum_queued_timeout(tmp_path, monkeypatch):
+    for name in [name for name in os.environ if name.upper().startswith("CHRIEK_")]:
+        monkeypatch.delenv(name)
+    for name, value in config_api_env(tmp_path, CHRIEK_QUEUED_TIMEOUT_SECONDS="604800").items():
+        monkeypatch.setenv(name, value)
+    built: list[Settings] = []
+    monkeypatch.setattr(cli_module, "create_app", lambda settings: built.append(settings))
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: None)
+
+    assert main(["api"]) == 0
+    [settings] = built
+    assert settings.queued_timeout_seconds == 604800
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "1.5", "604801"])
 def test_api_command_rejects_an_invalid_queued_timeout(tmp_path, monkeypatch, capsys, raw):
     for name in [name for name in os.environ if name.upper().startswith("CHRIEK_")]:
         monkeypatch.delenv(name)
@@ -1432,6 +1455,90 @@ def test_stranded_full_queue_frees_at_the_next_submission_without_polling(tmp_pa
         )
         assert polled["finished_at"] == api_module._iso(expired_at)
     assert backend.renders == 0
+
+
+@needs_services
+def test_a_poll_that_cannot_record_the_queued_expiry_reports_the_job_as_read(
+    tmp_path, monkeypatch, caplog
+):
+    clock = FakeClock(time.time())
+    provider = Provider(status=202)
+    with (
+        serving(provider.app) as provider_url,
+        api(tmp_path, provider_url, clock=clock, CHRIEK_QUEUED_TIMEOUT_SECONDS="60") as client,
+    ):
+        job_id = submit(client, **SMALL)["id"]
+        clock.advance(61)
+        monkeypatch.setattr(JobStore, "fail_queued_timed_out", _connection_lost)
+
+        polled = client.get(f"/jobs/{job_id}", headers=ALICE)
+
+        assert polled.status_code == 200
+        assert (polled.json()["status"], polled.json()["error"]) == ("queued", None)
+    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert record.getMessage() == f"could not time out job {job_id}"
+    assert record.exc_info is not None
+
+
+@needs_services
+def test_a_dispatch_failing_after_a_poll_expired_the_job_keeps_the_expiry(
+    tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    clock = FakeClock(time.time())
+    gate = threading.Event()
+    provider = Provider(status=503, gate=gate)
+    dispatched = threading.Event()
+    dispatch = api_module.dispatch
+
+    def dispatching(*args):
+        try:
+            dispatch(*args)
+        finally:
+            dispatched.set()
+
+    monkeypatch.setattr(api_module, "dispatch", dispatching)
+
+    def get(base: str, job_id: str) -> dict:
+        request = urllib.request.Request(f"{base}/jobs/{job_id}", headers=ALICE)  # noqa: S310
+        with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310 - loopback
+            return json.loads(response.read())
+
+    try:
+        with serving(provider.app) as provider_url:
+            env = api_env(tmp_path, provider_url, CHRIEK_QUEUED_TIMEOUT_SECONDS="60")
+            app = create_app(Settings.from_env(env, Role.API), clock=clock)
+            with serving(app) as base:
+                request = urllib.request.Request(  # noqa: S310 - loopback test server
+                    f"{base}/jobs",
+                    data=json.dumps({"prompt": "x"} | SMALL).encode(),
+                    headers={"Content-Type": "application/json"} | ALICE,
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310
+                    job_id = json.loads(response.read())["id"]
+                assert provider.arrived.acquire(timeout=10)  # dispatch held at the gate
+                clock.advance(61)
+                expired_at = clock()
+                expired = get(base, job_id)
+                assert (expired["status"], expired["error"]) == ("failed", queued_timeout_error(60))
+                clock.advance(5)
+
+                gate.set()  # the endpoint now answers 503 to the held dispatch
+                assert dispatched.wait(10), "the held dispatch never finished"
+                job = get(base, job_id)
+    finally:
+        gate.set()
+
+    assert (job["status"], job["error"]) == ("failed", queued_timeout_error(60))
+    assert job["finished_at"] == api_module._iso(expired_at)
+    assert (job["started_at"], job["run"]) == (None, None)
+    [record] = [r for r in caplog.records if r.name == dispatch_module.__name__]
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == (
+        f"dispatching job {job_id} got no 2xx answer (the worker endpoint answered HTTP 503), "
+        f"{NO_LONGER_QUEUED}"
+    )
 
 
 @needs_services
