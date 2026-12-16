@@ -261,6 +261,7 @@ def test_a_hanging_probe_is_cut_off_within_the_wait(world):
                 f"ftp://AKSENTINEL:{SECRET}@127.0.0.1:59000/chriek-test",
                 "http://127.0.0.1:59000/chriek-test",
                 "http://AKSENTINEL@127.0.0.1:59000/chriek-test",
+                f"http://:{SECRET}@127.0.0.1:59000/chriek-test",
                 f"http://AKSENTINEL:{SECRET}@127.0.0.1:59000/",
                 f"http://AKSENTINEL:{SECRET}@:59000/chriek-test",
                 f"http://AKSENTINEL:{SECRET}@127.0.0.1:notaport/chriek-test",
