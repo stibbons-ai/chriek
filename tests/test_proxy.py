@@ -23,7 +23,7 @@ from conftest import (
 )
 
 from chriek.auth import PROXY_OWNER
-from chriek.config import ConfigError, Settings
+from chriek.config import ConfigError, Role, Settings
 
 # What clients behind a proxy may send: nothing, keys valid or invalid in api-key mode,
 # other schemes, and representative identity headers chriek must not trust. A sample,
@@ -158,7 +158,7 @@ def test_proxy_mode_rejects_the_bare_name_of_an_allowed_www_host(tmp_path):
 )
 def test_allowed_hosts_must_be_exact_names(tmp_path, hosts):
     with pytest.raises(ConfigError, match="CHRIEK_ALLOWED_HOSTS entry"):
-        Settings.from_env(proxy_env(tmp_path) | {"CHRIEK_ALLOWED_HOSTS": hosts})
+        Settings.from_env(proxy_env(tmp_path) | {"CHRIEK_ALLOWED_HOSTS": hosts}, Role.HOME)
 
 
 def test_api_key_mode_does_not_check_host(tmp_path):
@@ -215,7 +215,7 @@ def test_jobs_never_cross_between_api_key_and_proxy_mode(tmp_path, key_name):
 def test_no_api_key_name_can_own_the_proxy_owners_jobs(tmp_path):
     # Key names can't contain ":": the entry splits at the first one, so the owner is "proxy".
     env = base_env(tmp_path) | {"CHRIEK_API_KEYS": f"{PROXY_OWNER}:{ALICE_KEY}"}
-    assert Settings.from_env(env).api_keys == {"proxy": "shared:" + ALICE_KEY}
+    assert Settings.from_env(env, Role.HOME).api_keys == {"proxy": "shared:" + ALICE_KEY}
 
 
 def test_explicit_api_key_mode_still_requires_a_key(tmp_path):

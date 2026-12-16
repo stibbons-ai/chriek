@@ -46,7 +46,7 @@ from PIL import Image
 from sqlalchemy.exc import OperationalError
 
 from chriek.api import create_app
-from chriek.config import ConfigError, S3Settings, Settings
+from chriek.config import ConfigError, Role, S3Settings, Settings
 from chriek.images import S3Images
 from chriek.png import DIGITAL_SOURCE_TYPE, XMP_KEY
 from chriek.signing import UrlSigner
@@ -84,11 +84,11 @@ def s3_settings_env(tmp_path: Path, **changes: str) -> dict[str, str]:
 def test_local_storage_is_the_default(tmp_path):
     env = local_env(tmp_path)
     del env["CHRIEK_STORAGE_DIR"]
-    assert Settings.from_env(env).storage == Path("chriek-data/images")
+    assert Settings.from_env(env, Role.HOME).storage == Path("chriek-data/images")
 
 
 def test_s3_settings_with_defaults(tmp_path):
-    storage = Settings.from_env(s3_settings_env(tmp_path)).storage
+    storage = Settings.from_env(s3_settings_env(tmp_path), Role.HOME).storage
     assert storage == S3Settings(
         bucket="chriek-images",
         endpoint_url=None,
@@ -107,7 +107,8 @@ def test_s3_settings_with_endpoint_region_and_prefix(tmp_path):
             CHRIEK_S3_ENDPOINT_URL="https://s3.example.test:9000/",
             CHRIEK_S3_REGION="eu-central-1",
             CHRIEK_S3_PREFIX="team/chriek",
-        )
+        ),
+        Role.HOME,
     ).storage
     assert isinstance(storage, S3Settings)
     assert (storage.endpoint_url, storage.region, storage.prefix) == (
@@ -156,24 +157,24 @@ def test_invalid_s3_settings_are_refused_without_echoing_secrets(
     for name in removed:
         del env[name]
     with pytest.raises(ConfigError, match=message) as error:
-        Settings.from_env(env)
+        Settings.from_env(env, Role.HOME)
     assert SECRET not in str(error.value)
 
 
 def test_s3_settings_are_refused_with_local_storage(tmp_path):
     env = local_env(tmp_path) | {"CHRIEK_S3_SECRET_ACCESS_KEY": SECRET}
     with pytest.raises(ConfigError, match="CHRIEK_S3_SECRET_ACCESS_KEY applies only when") as error:
-        Settings.from_env(env)
+        Settings.from_env(env, Role.HOME)
     assert SECRET not in str(error.value)
 
 
 def test_s3_endpoint_errors_describe_an_origin_and_public_url_errors_a_prefix(tmp_path):
     for raw in ("ftp://h", "https://h:0"):
         with pytest.raises(ConfigError, match="CHRIEK_S3_ENDPOINT_URL .*port") as error:
-            Settings.from_env(s3_settings_env(tmp_path, CHRIEK_S3_ENDPOINT_URL=raw))
+            Settings.from_env(s3_settings_env(tmp_path, CHRIEK_S3_ENDPOINT_URL=raw), Role.HOME)
         assert "prefix" not in str(error.value)
     with pytest.raises(ConfigError, match="CHRIEK_PUBLIC_URL .*path prefix"):
-        Settings.from_env(local_env(tmp_path) | {"CHRIEK_PUBLIC_URL": "ftp://h"})
+        Settings.from_env(local_env(tmp_path) | {"CHRIEK_PUBLIC_URL": "ftp://h"}, Role.HOME)
 
 
 def _stubbed_s3() -> tuple[object, Stubber]:
@@ -209,7 +210,7 @@ def test_test_bucket_access_errors_propagate_without_creating_it():
 
 def test_unreachable_storage_stops_startup_without_leaking_credentials(tmp_path):
     env = s3_settings_env(tmp_path, CHRIEK_S3_ENDPOINT_URL="http://127.0.0.1:9")
-    settings = Settings.from_env(env)
+    settings = Settings.from_env(env, Role.HOME)
     with pytest.raises(StorageError, match="CHRIEK_S3_BUCKET chriek-images cannot be used") as e:
         create_app(settings)
     assert SECRET not in str(e.value)
@@ -698,7 +699,7 @@ def test_s3_store_failure_after_references_removes_them(tmp_path, storage, s3_cl
         raise OperationalError("INSERT", {}, RuntimeError("database is full"))
 
     monkeypatch.setattr(JobStore, "create", failing_create)
-    app = create_app(Settings.from_env(base_env(tmp_path)))
+    app = create_app(Settings.from_env(base_env(tmp_path), Role.HOME))
     with TestClient(app, raise_server_exceptions=False) as client:
         response = client.post(
             "/jobs",
@@ -749,7 +750,7 @@ def test_s3_write_failure_fails_submission_without_leaking(
     ],
 )
 def test_s3_unusable_bucket_stops_startup_without_leaking(tmp_path, storage, changes, code):
-    settings = Settings.from_env(base_env(tmp_path) | changes)
+    settings = Settings.from_env(base_env(tmp_path) | changes, Role.HOME)
     with pytest.raises(StorageError, match=f"cannot be used \\(S3 error {code}\\)") as error:
         create_app(settings)
     assert SECRET not in str(error.value)

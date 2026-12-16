@@ -9,6 +9,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import ClassVar
 from urllib.parse import urlsplit
 
 from sqlalchemy.engine import URL, make_url
@@ -120,8 +121,8 @@ RESERVED_DISPATCH_HEADERS = (
     "Idempotency-Key",
     WORKER_TOKEN_HEADER,
 )
-# Never settable as CHRIEK_DISPATCH_ID_HEADER: a per-job value there would break the request's
-# framing, connection handling or routing.
+# Never configurable as a dispatch header: a value there would break the request's framing,
+# connection handling or routing.
 FRAMING_HEADERS = (
     "Connection",
     "Content-Length",
@@ -133,6 +134,9 @@ FRAMING_HEADERS = (
     "Trailer",
     "Transfer-Encoding",
     "Upgrade",
+)
+BLOCKED_DISPATCH_HEADERS = frozenset(
+    name.lower() for name in (*RESERVED_DISPATCH_HEADERS, *FRAMING_HEADERS)
 )
 DEFAULT_ALLOWED_HOSTS = "localhost,127.0.0.1,[::1]"
 _LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
@@ -161,7 +165,8 @@ class Role(StrEnum):
 _REFUSED_SETTINGS = {
     # Home mode's own worker runs every queued job, so it never expires one.
     Role.HOME: DISPATCH_NAMES | {"CHRIEK_QUEUED_TIMEOUT_SECONDS", "CHRIEK_WORKER_TOKEN"},
-    Role.API: frozenset({"CHRIEK_BACKEND", "CHRIEK_OFFLOAD"}),  # the API never loads a model
+    # The API never loads a model, and needs the shared Postgres, so a SQLite path is inert.
+    Role.API: frozenset({"CHRIEK_BACKEND", "CHRIEK_DB_PATH", "CHRIEK_OFFLOAD"}),
     Role.WORKER: SETTING_NAMES - WORKER_SETTING_NAMES,
 }
 
@@ -231,6 +236,7 @@ class Dispatch:
 
 @dataclass(frozen=True)
 class Settings:
+    role: Role  # Role.HOME or Role.API; selects the app `create_app` builds
     database: Path | URL  # SQLite file (or ":memory:") or a Postgres URL
     public_url: str  # scheme://authority[/prefix], no trailing slash
     storage: Path | S3Settings  # local image directory or S3-compatible bucket
@@ -250,8 +256,10 @@ class Settings:
     queued_timeout_seconds: int | None = None
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str], role: Role = Role.HOME) -> Settings:
+    def from_env(cls, env: Mapping[str, str], role: Role) -> Settings:
         """Home (`chriek serve`) or serverless API (`chriek api`) settings."""
+        if role not in (Role.HOME, Role.API):
+            raise ConfigError("chriek worker settings come from WorkerSettings.from_env")
         _refuse(env, role)
         backend = BackendSettings.from_env(env)
         limits = Limits(
@@ -287,6 +295,7 @@ class Settings:
             dispatch = _dispatch(env, {signing_secret, *api_keys, *api_keys.values()})
             queued_timeout = _int(env, "CHRIEK_QUEUED_TIMEOUT_SECONDS", 900, 1, 7 * 24 * 3600)
         return cls(
+            role=role,
             public_url=_public_url(env.get("CHRIEK_PUBLIC_URL", "")),
             database=database,
             storage=storage,
@@ -314,6 +323,7 @@ class Settings:
 class WorkerSettings:
     """`chriek worker`: shared Postgres and bucket, the model backend and the invocation token."""
 
+    role: ClassVar[Role] = Role.WORKER
     database: URL
     storage: S3Settings
     worker_token: str = field(repr=False)
@@ -424,23 +434,31 @@ def _dispatch_headers(raw: str) -> dict[str, str]:
     credential, and a name may be one pasted in the wrong place."""
     form = "CHRIEK_DISPATCH_HEADERS must be a JSON object of header names to string values"
     try:
-        headers = json.loads(raw)
+        # Objects as tuples of members, so a repeated name stays visible; arrays stay lists.
+        pairs = json.loads(raw, object_pairs_hook=tuple)
     except ValueError:
         raise ConfigError(form) from None
-    if not isinstance(headers, dict) or not all(isinstance(v, str) for v in headers.values()):
+    if not isinstance(pairs, tuple) or not all(isinstance(v, str) for _, v in pairs):
         raise ConfigError(form)
-    reserved = {name.lower() for name in RESERVED_DISPATCH_HEADERS}
-    for name, value in headers.items():
+    headers: dict[str, str] = {}
+    seen: set[str] = set()
+    for name, value in pairs:
         if not HEADER_NAME_PATTERN.fullmatch(name) or not all(" " <= c <= "~" for c in value):
             raise ConfigError(
                 "CHRIEK_DISPATCH_HEADERS names must be HTTP header tokens and values printable "
                 "ASCII characters"
             )
-        if name.lower() in reserved:
+        if name.lower() in BLOCKED_DISPATCH_HEADERS:
             raise ConfigError(
-                f"CHRIEK_DISPATCH_HEADERS must not set {', '.join(RESERVED_DISPATCH_HEADERS)}; "
-                "chriek sets them (CHRIEK_DISPATCH_TOKEN sends Authorization)"
+                f"CHRIEK_DISPATCH_HEADERS must not set {', '.join(RESERVED_DISPATCH_HEADERS)} "
+                "(chriek sets them; CHRIEK_DISPATCH_TOKEN sends Authorization) or "
+                f"{', '.join(FRAMING_HEADERS)}; names are case-insensitive"
             )
+        # urllib normalizes the case of names, so X-A and x-a would collapse into one header.
+        if name.lower() in seen:
+            raise ConfigError("CHRIEK_DISPATCH_HEADERS names must differ case-insensitively")
+        seen.add(name.lower())
+        headers[name] = value
     return headers
 
 
@@ -450,8 +468,7 @@ def _dispatch_id_header(name: str | None, headers: Mapping[str, str]) -> str | N
         return None
     if not HEADER_NAME_PATTERN.fullmatch(name):
         raise ConfigError("CHRIEK_DISPATCH_ID_HEADER must be one HTTP header token")
-    taken = {n.lower() for n in (*RESERVED_DISPATCH_HEADERS, *FRAMING_HEADERS, *headers)}
-    if name.lower() in taken:
+    if name.lower() in BLOCKED_DISPATCH_HEADERS | {n.lower() for n in headers}:
         raise ConfigError(
             "CHRIEK_DISPATCH_ID_HEADER must not name a header chriek sets "
             f"({', '.join(RESERVED_DISPATCH_HEADERS)}), one in CHRIEK_DISPATCH_HEADERS, or "

@@ -36,7 +36,7 @@ from sqlalchemy.orm import Session
 
 from chriek.api import create_app
 from chriek.backend import FakeBackend
-from chriek.config import Settings
+from chriek.config import Role, Settings
 
 POSTGRES_URL = os.environ.get("CHRIEK_TEST_POSTGRES_URL")
 S3_URL = os.environ.get("CHRIEK_TEST_S3_URL")
@@ -383,7 +383,7 @@ def running(
     env_base: Callable[[Path], dict[str, str]] = base_env,
     **env: str,
 ) -> Iterator[TestClient]:
-    settings = Settings.from_env(env_base(tmp_path) | env)
+    settings = Settings.from_env(env_base(tmp_path) | env, Role.HOME)
     app = create_app(settings, backend=backend or FakeBackend(), clock=clock or time.time)
     with TestClient(app) as client:
         yield client

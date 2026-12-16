@@ -41,6 +41,7 @@ def dispatch(settings: Dispatch, store: JobStore, job_id: str, clock: Callable[[
             WORKER_TOKEN_HEADER: settings.worker_token,
         },
     )
+    timed_out = False
     try:
         # Built per call, not at import: the HTTPS handler reads SSLKEYLOGFILE when created.
         opener = urllib.request.build_opener(_NoRedirect)
@@ -51,15 +52,21 @@ def dispatch(settings: Dispatch, store: JobStore, job_id: str, clock: Callable[[
         reason = f"the worker endpoint answered HTTP {error.code}"
         error.close()
     except (OSError, ValueError, http.client.HTTPException) as error:  # timeouts, refusals
-        # urllib wraps a connect timeout in URLError; a read timeout arrives bare.
-        if isinstance(error, TimeoutError) or isinstance(
-            getattr(error, "reason", None), TimeoutError
-        ):
+        # urllib wraps errors before the answer (connect, TLS, send) in URLError; errors while
+        # reading the answer arrive bare. Only class names are reported: messages may carry
+        # the URL or the endpoint's bytes.
+        cause = error
+        if isinstance(error, urllib.error.URLError) and isinstance(error.reason, BaseException):
+            cause = error.reason
+        timed_out = isinstance(cause, TimeoutError)
+        if timed_out:
             reason = (
                 f"the worker endpoint gave no answer within {settings.timeout_seconds:g} seconds"
             )
+        elif isinstance(cause, http.client.HTTPException):  # bad status line, disconnect
+            reason = f"the worker endpoint sent no valid HTTP answer ({type(cause).__name__})"
         else:
-            reason = f"the worker endpoint could not be reached ({type(error).__name__})"
+            reason = f"the worker endpoint could not be reached ({type(cause).__name__})"
     try:
         failed = store.fail_queued(job_id, f"dispatch failed: {reason}", clock())
     except Exception:
@@ -67,9 +74,13 @@ def dispatch(settings: Dispatch, store: JobStore, job_id: str, clock: Callable[[
         return
     if failed:
         log.error("dispatching job %s failed: %s; the job failed", job_id, reason)
-    else:  # a worker claimed it meanwhile, e.g. a synchronous endpoint answering after rendering
-        log.info(
-            "dispatching job %s got no 2xx answer (%s) after a worker claimed it; its state stands",
-            job_id,
-            reason,
-        )
+        return
+    # A worker claimed it meanwhile. A synchronous endpoint still rendering at the timeout is
+    # expected; any other failure, such as a 5xx for a result the worker could not save, may
+    # need an operator.
+    log.log(
+        logging.INFO if timed_out else logging.WARNING,
+        "dispatching job %s got no 2xx answer (%s) after a worker claimed it; its state stands",
+        job_id,
+        reason,
+    )

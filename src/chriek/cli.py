@@ -68,8 +68,7 @@ def main(argv: list[str] | None = None) -> int:
             return _smoke(args)
         if args.command == "worker":
             return _serve(WorkerSettings.from_env(os.environ))
-        role = Role.API if args.command == "api" else Role.HOME
-        return _serve(Settings.from_env(os.environ, role))
+        return _serve(Settings.from_env(os.environ, Role(args.command)))
     except ConfigError as error:
         print(f"chriek: configuration error: {error}", file=sys.stderr)
         return 2
@@ -78,10 +77,7 @@ def main(argv: list[str] | None = None) -> int:
 def _serve(settings: Settings | WorkerSettings) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     try:
-        if isinstance(settings, WorkerSettings):
-            app = create_worker_app(settings)
-        else:
-            app = create_app(settings)
+        app = (create_worker_app if settings.role is Role.WORKER else create_app)(settings)
     except StorageError as error:
         print(f"chriek: storage error: {error}", file=sys.stderr)
         return 2

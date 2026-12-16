@@ -57,7 +57,7 @@ import chriek.images
 from chriek.api import create_app
 from chriek.auth import PROXY_OWNER
 from chriek.backend import FakeBackend
-from chriek.config import Settings
+from chriek.config import Role, Settings
 from chriek.images import LocalImages, reference_path
 from chriek.signing import UrlSigner
 from chriek.storage import StorageError
@@ -553,7 +553,7 @@ def test_startup_refuses_a_database_with_both_reference_tables(tmp_path):
     before = db_dump(tmp_path)
 
     with pytest.raises(StorageError, match="job_references"):
-        create_app(Settings.from_env(base_env(tmp_path)), backend=FakeBackend())
+        create_app(Settings.from_env(base_env(tmp_path), Role.HOME), backend=FakeBackend())
     assert db_dump(tmp_path) == before
 
 
@@ -1533,11 +1533,12 @@ _SUBMIT_FROM_STDIN = """
 import json, sys
 from fastapi.testclient import TestClient
 from chriek.api import create_app
-from chriek.config import Settings
+from chriek.config import Role, Settings
 
 env, headers = json.loads(sys.argv[1]), json.loads(sys.argv[2])
 body = sys.stdin.buffer.read()
-with TestClient(create_app(Settings.from_env(env)), raise_server_exceptions=False) as client:
+app = create_app(Settings.from_env(env, Role.HOME))
+with TestClient(app, raise_server_exceptions=False) as client:
     print(client.post("/jobs", headers=headers, content=body).status_code)
 """
 
@@ -1660,7 +1661,7 @@ def test_references_exist_when_job_becomes_claimable_and_create_failure_cleans_u
         # Keep the worker busy so only the observer can claim the next queued job.
         blocker = submit(client, prompt="hold worker", width=16, height=16)
         assert gated.rendering.wait(5)
-        observer = JobStore(Settings.from_env(base_env(tmp_path)).database)
+        observer = JobStore(Settings.from_env(base_env(tmp_path), Role.HOME).database)
         monkeypatch.setattr(JobStore, "create", observed_create)
         event.listen(Session, "after_commit", claim_on_first_commit)
         try:
@@ -1683,7 +1684,7 @@ def test_references_exist_when_job_becomes_claimable_and_create_failure_cleans_u
     # A failure inside the admitting transaction, after `put_references` has written the
     # files but before COMMIT, rolls everything back: the references are removed too.
     fail_dir = tmp_path / "fail_case"
-    app = create_app(Settings.from_env(base_env(fail_dir)))
+    app = create_app(Settings.from_env(base_env(fail_dir), Role.HOME))
     with (
         _fault_in_create(monkeypatch, "after_flush") as fired,
         TestClient(app, raise_server_exceptions=False) as fail_client,
@@ -1708,7 +1709,7 @@ def test_references_exist_when_job_becomes_claimable_and_create_failure_cleans_u
         raise OperationalError("INSERT", {}, RuntimeError("database is full"))
 
     monkeypatch.setattr(JobStore, "create", failing_create_with_stuck_files)
-    app = create_app(Settings.from_env(base_env(stuck_dir)))
+    app = create_app(Settings.from_env(base_env(stuck_dir), Role.HOME))
     try:
         with (
             TestClient(app) as stuck_client,
@@ -1746,7 +1747,7 @@ def test_second_reference_write_failure_removes_the_first_and_stores_no_job(tmp_
 
     monkeypatch.setattr(chriek.images, "write_private", fail_second_reference)
     backend = CountingBackend()
-    app = create_app(Settings.from_env(base_env(tmp_path)), backend=backend)
+    app = create_app(Settings.from_env(base_env(tmp_path), Role.HOME), backend=backend)
     with TestClient(app, raise_server_exceptions=False) as client:
         resp = post_multipart(
             client,
@@ -3087,7 +3088,7 @@ def test_lost_commit_acknowledgement_keeps_the_committed_job_and_its_references(
     with monkeypatch.context() as patch:
         # The job stays queued until the restart below runs it.
         patch.setattr(JobStore, "claim_next", lambda _self, now: None)
-        app = create_app(Settings.from_env(base_env(tmp_path)))
+        app = create_app(Settings.from_env(base_env(tmp_path), Role.HOME))
         with (
             _fault_in_create(patch, "after_commit", error) as fired,
             TestClient(app, raise_server_exceptions=False) as client,
@@ -3119,7 +3120,7 @@ def test_lost_commit_acknowledgement_keeps_the_committed_job_and_its_references(
 def test_failed_commit_call_keeps_references_even_when_nothing_was_committed(tmp_path, monkeypatch):
     storage = Path(base_env(tmp_path)["CHRIEK_STORAGE_DIR"])
     backend = CountingBackend()
-    app = create_app(Settings.from_env(base_env(tmp_path)), backend=backend)
+    app = create_app(Settings.from_env(base_env(tmp_path), Role.HOME), backend=backend)
     with (
         _fault_in_create(monkeypatch, "before_commit") as fired,
         TestClient(app, raise_server_exceptions=False) as client,
@@ -3149,7 +3150,7 @@ def test_failure_building_the_returned_job_rolls_back_rows_and_files(tmp_path, m
     with monkeypatch.context() as patch:
         patch.setattr(JobStore, "claim_next", lambda _self, now: None)  # keep rows inspectable
         patch.setattr(chriek.store.Job, "__init__", init)
-        app = create_app(Settings.from_env(base_env(tmp_path)))
+        app = create_app(Settings.from_env(base_env(tmp_path), Role.HOME))
         with TestClient(app, raise_server_exceptions=False) as client:
             response = post_multipart(
                 client,
