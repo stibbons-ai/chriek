@@ -407,8 +407,9 @@ def test_dispatch_timeout_is_named_as_such(monkeypatch, error):
     [
         (
             urllib.error.URLError(ConnectionRefusedError(61, "refused SENTINEL")),
-            "could not be reached (ConnectionRefusedError)",
+            "connection failed (ConnectionRefusedError)",
         ),
+        (ConnectionResetError(54, "reset SENTINEL"), "connection failed (ConnectionResetError)"),
         (
             http.client.BadStatusLine("SENTINEL"),
             "sent no valid HTTP answer (BadStatusLine)",
@@ -418,7 +419,7 @@ def test_dispatch_timeout_is_named_as_such(monkeypatch, error):
             "sent no valid HTTP answer (RemoteDisconnected)",
         ),
     ],
-    ids=["refused", "bad-status-line", "remote-disconnect"],
+    ids=["refused", "reset", "bad-status-line", "remote-disconnect"],
 )
 def test_dispatch_names_the_transport_error_class_and_nothing_secret(
     monkeypatch, caplog, error, reason
@@ -439,8 +440,9 @@ def test_dispatch_names_the_transport_error_class_and_nothing_secret(
             logging.WARNING,
         ),
         (TimeoutError("timed out"), logging.INFO),  # a synchronous endpoint still rendering
+        (ConnectionResetError(54, "reset SENTINEL"), logging.WARNING),
     ],
-    ids=["5xx", "timeout"],
+    ids=["5xx", "timeout", "reset"],
 )
 def test_dispatch_after_a_claim_warns_on_a_5xx_but_not_on_a_timeout(
     monkeypatch, caplog, error, level
@@ -991,7 +993,7 @@ def test_delivery_failure_fails_the_queued_job_without_secrets(tmp_path, caplog,
     expected = (
         f"dispatch failed: the worker endpoint answered HTTP {answer}"
         if answer
-        else "dispatch failed: the worker endpoint could not be reached (ConnectionRefusedError)"
+        else "dispatch failed: the worker endpoint connection failed (ConnectionRefusedError)"
     )
     assert job["error"] == expected
     assert job["finished_at"] is not None

@@ -66,7 +66,8 @@ def dispatch(settings: Dispatch, store: JobStore, job_id: str, clock: Callable[[
         elif isinstance(cause, http.client.HTTPException):  # bad status line, disconnect
             reason = f"the worker endpoint sent no valid HTTP answer ({type(cause).__name__})"
         else:
-            reason = f"the worker endpoint could not be reached ({type(cause).__name__})"
+            # Refusal or a reset after connecting: true of both, so no "unreachable" claim.
+            reason = f"the worker endpoint connection failed ({type(cause).__name__})"
     try:
         failed = store.fail_queued(job_id, f"dispatch failed: {reason}", clock())
     except Exception:
