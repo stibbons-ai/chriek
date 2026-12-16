@@ -5,6 +5,7 @@ bucket the roles require, so they run only with both CHRIEK_TEST_POSTGRES_URL an
 CHRIEK_TEST_S3_URL (see conftest.py); the worker serves real HTTP on a loopback port.
 """
 
+import dataclasses
 import http.client
 import io
 import json
@@ -19,7 +20,6 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -283,6 +283,39 @@ FACTORY_MISUSES = {
             Settings.from_env(config_api_env(tmp), Role.API), backend=FakeBackend()
         ),
         "chriek api renders nothing: it takes no backend",
+    ),
+    "home settings with dispatch and a backend": (
+        lambda tmp: create_app(
+            dataclasses.replace(
+                Settings.from_env(base_env(tmp), Role.HOME),
+                dispatch=Settings.from_env(config_api_env(tmp), Role.API).dispatch,
+            ),
+            backend=FakeBackend(),
+        ),
+        "chriek serve settings take no dispatch and no queued timeout",
+    ),
+    "home settings with a queued timeout": (
+        lambda tmp: create_app(
+            dataclasses.replace(
+                Settings.from_env(base_env(tmp), Role.HOME), queued_timeout_seconds=900
+            ),
+            backend=FakeBackend(),
+        ),
+        "chriek serve settings take no dispatch and no queued timeout",
+    ),
+    "api settings without dispatch": (
+        lambda tmp: create_app(
+            dataclasses.replace(Settings.from_env(config_api_env(tmp), Role.API), dispatch=None)
+        ),
+        "chriek api settings need a dispatch and a queued timeout",
+    ),
+    "api settings without a queued timeout": (
+        lambda tmp: create_app(
+            dataclasses.replace(
+                Settings.from_env(config_api_env(tmp), Role.API), queued_timeout_seconds=None
+            )
+        ),
+        "chriek api settings need a dispatch and a queued timeout",
     ),
 }
 
@@ -713,7 +746,7 @@ def worker(tmp_path: Path, backend) -> Iterator[str]:
 def worker_app_with_lock(tmp_path: Path, backend, lock) -> FastAPI:
     """A worker app rendering under `lock`; the stand-in is visible only while it is built."""
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(api_module, "threading", SimpleNamespace(Lock=lambda: lock))
+        patch.setattr(api_module, "Lock", lambda: lock)
         return create_worker_app(WorkerSettings.from_env(worker_env(tmp_path)), backend=backend)
 
 

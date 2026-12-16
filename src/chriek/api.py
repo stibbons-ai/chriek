@@ -7,7 +7,6 @@ import logging
 import re
 import secrets
 import struct
-import threading
 import time
 import uuid
 import zlib
@@ -16,6 +15,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Any
 
 from fastapi import (
@@ -215,6 +215,13 @@ def create_app(
     nothing, so it refuses a `backend`."""
     if settings.role not in (Role.HOME, Role.API):
         raise ValueError(f"create_app builds chriek serve or api, not chriek {settings.role}")
+    # Role picks the local worker, dispatch delivers jobs: they must agree, or one job could
+    # render here and be dispatched too, or never be delivered at all.
+    serverless = settings.dispatch is not None, settings.queued_timeout_seconds is not None
+    if settings.role is Role.HOME and any(serverless):
+        raise ValueError("chriek serve settings take no dispatch and no queued timeout")
+    if settings.role is Role.API and not all(serverless):
+        raise ValueError("chriek api settings need a dispatch and a queued timeout")
     if settings.role is Role.API:
         if backend is not None:
             raise ValueError("chriek api renders nothing: it takes no backend")
@@ -475,7 +482,7 @@ def create_worker_app(
     # One render at a time per process: a second invocation waits, then reports the state its
     # job reached. A duplicate delivered to this process thus returns the first delivery's
     # outcome; one delivered to another process may find the job still running.
-    rendering = threading.Lock()
+    rendering = Lock()
     invocations = APIRouter(
         route_class=_authenticated_route(
             worker_authenticator(settings.worker_token), multipart_uploads=False
