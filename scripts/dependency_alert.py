@@ -7,9 +7,10 @@
 
 `notify --kind KIND` keeps one open, workflow-owned GitHub issue for the current failure
 episode, assigned to ASSIGNEE: it opens one, or updates the open one if this run is newer than
-the run it records. An empty KIND means the audit job failed before it classified anything
-(checkout, setup, launcher). Owned means: opened by the workflow token's bot user and starting
-with the alert marker. Any API error, or an alert left without its assignee, exits 1.
+the run it records. An empty KIND means the audit job failed or timed out before it classified
+anything (checkout, setup, launcher, an interrupted audit). Owned means: opened by the workflow
+token's bot user and starting with the alert marker. Any API error, or an alert left without its
+assignee, exits 1.
 
 Stdlib only: the notifier runs on the runner's own python3, without the project environment.
 """
@@ -32,13 +33,13 @@ MARKER_RE = re.compile(r"<!-- chriek-dependency-audit-alert run=(\d+) attempt=(\
 TITLES = {
     "vulnerable": "Dependency audit: known vulnerabilities in locked dependencies",
     "operational": "Dependency audit: the audit could not complete (nothing proven)",
-    "": "Dependency audit: the run failed before the audit completed (nothing proven)",
+    "": "Dependency audit: the run failed or timed out before a verdict (nothing proven)",
 }
 SUMMARIES = {
     "vulnerable": "the audit found known vulnerabilities in locked dependencies",
     "operational": "the audit could not complete, so nothing was proven either way",
-    "": "the run failed before the audit completed (checkout, setup or launcher), "
-    "so nothing was proven either way",
+    "": "the run failed or timed out before the audit reached a verdict (checkout, setup, "
+    "launcher or an interrupted audit), so nothing was proven either way",
 }
 
 

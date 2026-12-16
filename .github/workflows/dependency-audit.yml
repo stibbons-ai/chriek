@@ -12,21 +12,26 @@ permissions: {}
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     permissions:
       contents: read
     outputs:
       kind: ${{ steps.audit.outputs.kind }}
+    # Deadlines sit on steps, not the job: a timed-out step fails the job, so notify runs
+    # (empty kind); a job-level timeout would cancel it and skip notify.
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 10
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        timeout-minutes: 10
         with:
           enable-cache: true
       - run: uv sync --locked
+        timeout-minutes: 15
       - id: audit
         run: python3 scripts/dependency_alert.py audit
+        timeout-minutes: 30
 
   # Only this job can write issues. It runs whenever the audit job failed, including before
   # the audit step (empty kind); its own failure shows as a second failed job.
@@ -34,7 +39,6 @@ jobs:
     needs: audit
     if: failure()
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     permissions:
       contents: read
       issues: write
@@ -45,9 +49,11 @@ jobs:
       queue: max
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 10
         with:
           persist-credentials: false
       - run: python3 scripts/dependency_alert.py notify --kind "$KIND"
+        timeout-minutes: 10
         env:
           KIND: ${{ needs.audit.outputs.kind }}
           GITHUB_TOKEN: ${{ github.token }}
