@@ -5,6 +5,8 @@ bucket the roles require, so they run only with both CHRIEK_TEST_POSTGRES_URL an
 CHRIEK_TEST_S3_URL (see conftest.py); the worker serves real HTTP on a loopback port.
 """
 
+import dataclasses
+import http.client
 import io
 import json
 import logging
@@ -18,7 +20,6 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -47,12 +48,14 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import make_url
 from sqlalchemy.exc import OperationalError
+from test_body_limits import MAX_BODY_BYTES, MIB, asgi_request
 from test_references import _fault_in_create, post_multipart, submit_multipart
 
 from chriek import api as api_module
 from chriek import cli as cli_module
 from chriek import dispatch as dispatch_module
 from chriek.api import create_app, create_worker_app
+from chriek.backend import FakeBackend
 from chriek.cli import main
 from chriek.config import (
     SETTING_NAMES,
@@ -85,16 +88,14 @@ SHARED = {  # configuration-only stand-ins for the shared database and bucket
 
 
 def api_env(tmp_path: Path, url: str, **changes: str) -> dict[str, str]:
-    return (
-        base_env(tmp_path)
-        | {
-            "CHRIEK_DISPATCH_URL": url,
-            "CHRIEK_DISPATCH_TOKEN": PROVIDER_TOKEN,
-            "CHRIEK_DISPATCH_HEADERS": json.dumps({"Prefer": "respond-async"}),
-            "CHRIEK_WORKER_TOKEN": WORKER_TOKEN,
-        }
-        | changes
-    )
+    env = base_env(tmp_path) | {
+        "CHRIEK_DISPATCH_URL": url,
+        "CHRIEK_DISPATCH_TOKEN": PROVIDER_TOKEN,
+        "CHRIEK_DISPATCH_HEADERS": json.dumps({"Prefer": "respond-async"}),
+        "CHRIEK_WORKER_TOKEN": WORKER_TOKEN,
+    }
+    env.pop("CHRIEK_DB_PATH")  # chriek api refuses it
+    return env | changes
 
 
 def worker_env(tmp_path: Path) -> dict[str, str]:
@@ -112,6 +113,7 @@ def config_api_env(tmp_path: Path, **changes: str) -> dict[str, str]:
         }
     )
     env.pop("CHRIEK_STORAGE_DIR", None)
+    env.pop("CHRIEK_DB_PATH")
     return env | changes
 
 
@@ -142,10 +144,12 @@ def config_api_env(tmp_path: Path, **changes: str) -> dict[str, str]:
         ),
         ({"CHRIEK_BACKEND": "fake"}, None, "CHRIEK_BACKEND does not apply to chriek api"),
         ({"CHRIEK_OFFLOAD": "none"}, None, "CHRIEK_OFFLOAD does not apply to chriek api"),
+        # Refused although CHRIEK_DATABASE_URL, which would take precedence, is set.
+        ({"CHRIEK_DB_PATH": "chriek.db"}, None, "CHRIEK_DB_PATH does not apply to chriek api"),
         ({"CHRIEK_DISPATCH_URL": "ftp://worker.example"}, None, "CHRIEK_DISPATCH_URL must be"),
         *(
             ({"CHRIEK_DISPATCH_HEADERS": raw}, None, "must be a JSON object")
-            for raw in ("Prefer: respond-async", '{"Prefer": 1}', "[]", '"x"')
+            for raw in ("Prefer: respond-async", '{"Prefer": 1}', '{"Prefer": {}}', "[]", '"x"')
         ),
         *(
             (
@@ -158,8 +162,29 @@ def config_api_env(tmp_path: Path, **changes: str) -> dict[str, str]:
                 "CONTENT-TYPE",
                 "idempotency-KEY",
                 "x-Chriek-Worker-Token",
+                "Host",
+                "content-length",
+                "TRANSFER-ENCODING",
+                "connection",
+                "Expect",
             )
         ),
+        *(
+            ({"CHRIEK_DISPATCH_HEADERS": raw}, None, "names must differ case-insensitively")
+            for raw in (
+                json.dumps({PROVIDER_TOKEN: "x", PROVIDER_TOKEN.lower(): "y"}),
+                f'{{"{PROVIDER_TOKEN}": "x", "{PROVIDER_TOKEN}": "y"}}',  # json.loads keeps one
+            )
+        ),
+        *(
+            (
+                {"CHRIEK_DISPATCH_HEADERS": json.dumps({name: "x"})},
+                None,
+                "names must be HTTP header tokens",
+            )
+            for name in ("", f"{PROVIDER_TOKEN} x", f"{PROVIDER_TOKEN}:", "X-Key\r\nHost")
+        ),
+        ({"CHRIEK_DISPATCH_TOKEN": ""}, None, "CHRIEK_DISPATCH_TOKEN must"),
         (
             {"CHRIEK_DISPATCH_HEADERS": json.dumps({"X-Key": f"{PROVIDER_TOKEN}\r\nX: y"})},
             None,
@@ -220,6 +245,92 @@ def test_api_role_rejects_configuration_without_leaking_secrets(
         assert secret not in str(error.value)
 
 
+def test_settings_need_an_explicit_home_or_api_role(tmp_path):
+    env = base_env(tmp_path)
+    with pytest.raises(TypeError):
+        Settings.from_env(env)  # no default role
+    with pytest.raises(ConfigError, match="WorkerSettings"):
+        Settings.from_env(env, Role.WORKER)
+
+
+def test_worker_settings_repr_omits_the_worker_token_and_s3_secret():
+    token, s3_secret = "worker-token-REPR-SENTINEL-0123456789", "s3-secret-REPR-SENTINEL"
+    settings = WorkerSettings.from_env(
+        SHARED | {"CHRIEK_WORKER_TOKEN": token, "CHRIEK_S3_SECRET_ACCESS_KEY": s3_secret}
+    )
+    assert (settings.worker_token, settings.storage.secret_access_key) == (token, s3_secret)
+    assert token not in repr(settings)
+    assert s3_secret not in repr(settings)
+
+
+FACTORY_MISUSES = {
+    "worker settings to create_app": (
+        lambda _tmp: create_app(
+            WorkerSettings.from_env(SHARED | {"CHRIEK_WORKER_TOKEN": WORKER_TOKEN})
+        ),
+        "create_app builds chriek serve or api, not chriek worker",
+    ),
+    "home settings to create_worker_app": (
+        lambda tmp: create_worker_app(Settings.from_env(base_env(tmp), Role.HOME)),
+        "create_worker_app builds chriek worker, not chriek serve",
+    ),
+    "api settings to create_worker_app": (
+        lambda tmp: create_worker_app(Settings.from_env(config_api_env(tmp), Role.API)),
+        "create_worker_app builds chriek worker, not chriek api",
+    ),
+    "backend injected into the api": (
+        lambda tmp: create_app(
+            Settings.from_env(config_api_env(tmp), Role.API), backend=FakeBackend()
+        ),
+        "chriek api renders nothing: it takes no backend",
+    ),
+    "home settings with dispatch and a backend": (
+        lambda tmp: create_app(
+            dataclasses.replace(
+                Settings.from_env(base_env(tmp), Role.HOME),
+                dispatch=Settings.from_env(config_api_env(tmp), Role.API).dispatch,
+            ),
+            backend=FakeBackend(),
+        ),
+        "chriek serve settings take no dispatch and no queued timeout",
+    ),
+    "home settings with a queued timeout": (
+        lambda tmp: create_app(
+            dataclasses.replace(
+                Settings.from_env(base_env(tmp), Role.HOME), queued_timeout_seconds=900
+            ),
+            backend=FakeBackend(),
+        ),
+        "chriek serve settings take no dispatch and no queued timeout",
+    ),
+    "api settings without dispatch": (
+        lambda tmp: create_app(
+            dataclasses.replace(Settings.from_env(config_api_env(tmp), Role.API), dispatch=None)
+        ),
+        "chriek api settings need a dispatch and a queued timeout",
+    ),
+    "api settings without a queued timeout": (
+        lambda tmp: create_app(
+            dataclasses.replace(
+                Settings.from_env(config_api_env(tmp), Role.API), queued_timeout_seconds=None
+            )
+        ),
+        "chriek api settings need a dispatch and a queued timeout",
+    ),
+}
+
+
+@pytest.mark.parametrize("misuse", FACTORY_MISUSES)
+def test_app_factories_refuse_other_roles_settings_before_opening_anything(
+    tmp_path, monkeypatch, misuse
+):
+    for name in ("check_database", "open_images", "JobStore", "create_backend"):
+        monkeypatch.setattr(api_module, name, lambda *_a, n=name, **_kw: pytest.fail(n))
+    build, message = FACTORY_MISUSES[misuse]
+    with pytest.raises(ValueError, match=message):
+        build(tmp_path)
+
+
 def test_api_role_settings_carry_dispatch_headers(tmp_path):
     settings = Settings.from_env(
         config_api_env(
@@ -264,8 +375,18 @@ def dispatch_raising(monkeypatch, error: Exception, store: RecordingStore) -> No
             raise error
 
     monkeypatch.setattr(dispatch_module.urllib.request, "build_opener", lambda *_: Opener())
-    settings = Dispatch("https://worker.example/invoke", WORKER_TOKEN, {}, timeout_seconds=2.5)
+    settings = Dispatch(
+        "https://worker.example/path-token-SENTINEL/invoke",
+        WORKER_TOKEN,
+        {"Authorization": f"Bearer {PROVIDER_TOKEN}"},
+        timeout_seconds=2.5,
+    )
     dispatch_module.dispatch(settings, store, "job-1", lambda: 0.0)
+
+
+def assert_no_dispatch_secrets(text: str) -> None:
+    for secret in ("SENTINEL", PROVIDER_TOKEN, WORKER_TOKEN):
+        assert secret not in text
 
 
 @pytest.mark.parametrize(
@@ -279,6 +400,80 @@ def test_dispatch_timeout_is_named_as_such(monkeypatch, error):
     assert store.errors == [
         "dispatch failed: the worker endpoint gave no answer within 2.5 seconds"
     ]
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (
+            urllib.error.URLError(ConnectionRefusedError(61, "refused SENTINEL")),
+            "connection failed (ConnectionRefusedError)",
+        ),
+        (ConnectionResetError(54, "reset SENTINEL"), "connection failed (ConnectionResetError)"),
+        (
+            http.client.BadStatusLine("SENTINEL"),
+            "sent no valid HTTP answer (BadStatusLine)",
+        ),
+        (
+            http.client.RemoteDisconnected("closed SENTINEL"),
+            "sent no valid HTTP answer (RemoteDisconnected)",
+        ),
+    ],
+    ids=["refused", "reset", "bad-status-line", "remote-disconnect"],
+)
+def test_dispatch_names_the_transport_error_class_and_nothing_secret(
+    monkeypatch, caplog, error, reason
+):
+    caplog.set_level(logging.INFO)
+    store = RecordingStore(queued=True)
+    dispatch_raising(monkeypatch, error, store)
+    assert store.errors == [f"dispatch failed: the worker endpoint {reason}"]
+    assert f"job job-1 failed: the worker endpoint {reason}" in caplog.text
+    assert_no_dispatch_secrets(caplog.text)
+
+
+@pytest.mark.parametrize(
+    ("error", "level"),
+    [
+        (
+            urllib.error.HTTPError("https://w.example/SENTINEL", 503, "SENTINEL", {}, None),
+            logging.WARNING,
+        ),
+        (TimeoutError("timed out"), logging.INFO),  # a synchronous endpoint still rendering
+        (ConnectionResetError(54, "reset SENTINEL"), logging.WARNING),
+    ],
+    ids=["5xx", "timeout", "reset"],
+)
+def test_dispatch_after_a_claim_warns_on_a_5xx_but_not_on_a_timeout(
+    monkeypatch, caplog, error, level
+):
+    caplog.set_level(logging.INFO)
+    store = RecordingStore(queued=False)
+    dispatch_raising(monkeypatch, error, store)
+    assert len(store.errors) == 1  # the conditional failure found the job claimed
+    [record] = [r for r in caplog.records if r.name == dispatch_module.__name__]
+    assert record.levelno == level
+    assert "after a worker claimed it; its state stands" in record.getMessage()
+    assert_no_dispatch_secrets(caplog.text)
+
+
+@pytest.mark.parametrize("path", ["/hooks/run/", "/hooks/run"])
+def test_dispatch_posts_to_the_configured_path_verbatim(tmp_path, path):
+    paths: list[bytes] = []
+    recorder = FastAPI()
+
+    @recorder.post("/{rest:path}")
+    def record(request: Request) -> Response:
+        paths.append(request.scope["raw_path"])
+        return Response(status_code=202)
+
+    store = RecordingStore(queued=True)
+    with serving(recorder) as base:
+        env = config_api_env(tmp_path, CHRIEK_DISPATCH_URL=f"{base}{path}")
+        settings = Settings.from_env(env, Role.API).dispatch
+        assert settings is not None
+        dispatch_module.dispatch(settings, store, "job-1", lambda: 0.0)
+    assert (paths, store.errors) == ([path.encode()], [])
 
 
 @pytest.mark.parametrize("queued", [True, False])
@@ -317,7 +512,7 @@ def test_dispatch_logs_but_contains_a_failure_to_record_the_delivery_failure(mon
 )
 def test_home_role_refuses_serverless_settings(tmp_path, name):
     with pytest.raises(ConfigError, match=f"{name} does not apply to chriek serve"):
-        Settings.from_env(base_env(tmp_path) | {name: WORKER_TOKEN})
+        Settings.from_env(base_env(tmp_path) | {name: WORKER_TOKEN}, Role.HOME)
 
 
 @pytest.mark.parametrize(
@@ -364,7 +559,7 @@ def test_worker_role_reads_its_backend_and_listener():
 
 
 ROLE_SETTINGS = {
-    "serve": lambda tmp_path, env: Settings.from_env(base_env(tmp_path) | env),
+    "serve": lambda tmp_path, env: Settings.from_env(base_env(tmp_path) | env, Role.HOME),
     "api": lambda tmp_path, env: Settings.from_env(config_api_env(tmp_path, **env), Role.API),
     "worker": lambda _tmp, env: WorkerSettings.from_env(
         SHARED | {"CHRIEK_WORKER_TOKEN": WORKER_TOKEN} | env
@@ -394,7 +589,8 @@ def test_role_commands_stop_on_sqlite_before_opening_anything(
     env = {"CHRIEK_WORKER_TOKEN": WORKER_TOKEN}  # no CHRIEK_DATABASE_URL: SQLite
     if command == "api":
         env |= base_env(tmp_path) | {"CHRIEK_DISPATCH_URL": "https://worker.example/invoke"}
-        env.pop("CHRIEK_DATABASE_URL", None)
+        for name in ("CHRIEK_DATABASE_URL", "CHRIEK_DB_PATH"):  # the default SQLite file
+            env.pop(name, None)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: pytest.fail("server must not start"))
@@ -407,7 +603,41 @@ def test_role_commands_stop_on_sqlite_before_opening_anything(
         f"chriek: configuration error: chriek {command} requires CHRIEK_DATABASE_URL"
     )
     assert WORKER_TOKEN not in error
-    assert not (tmp_path / "db").exists()  # the SQLite file `chriek api` was given, unopened
+
+
+@needs_services
+@pytest.mark.parametrize(
+    ("command", "title", "route", "other_route"),
+    [("api", "chriek", "/jobs", "/invoke"), ("worker", "chriek worker", "/invoke", "/jobs")],
+)
+def test_role_commands_serve_their_own_app_where_told(
+    tmp_path, monkeypatch, command, title, route, other_route
+):
+    for name in [name for name in os.environ if name.upper().startswith("CHRIEK_")]:
+        monkeypatch.delenv(name)
+    if command == "api":
+        env = api_env(tmp_path, "https://worker.example/invoke")
+        monkeypatch.setattr(api_module, "create_backend", lambda *_: pytest.fail("API built one"))
+    else:
+        env = worker_env(tmp_path)
+    for name, value in (env | {"CHRIEK_HOST": "127.0.0.2", "CHRIEK_PORT": "9124"}).items():
+        monkeypatch.setenv(name, value)
+    served: list[tuple[FastAPI, dict]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: served.append((app, kw)))
+
+    assert main([command]) == 0
+    [(app, listener)] = served
+    assert app.title == title
+    assert listener == {
+        "host": "127.0.0.2",
+        "port": 9124,
+        "access_log": False,
+        "ssl_certfile": None,
+        "ssl_keyfile": None,
+    }
+    with TestClient(app) as client:  # runs the lifespan, which closes the store
+        assert client.post(route, json={}).status_code == 401  # its own, authenticated
+        assert client.post(other_route, json={}).status_code == 404
 
 
 @needs_services
@@ -517,6 +747,13 @@ def worker(tmp_path: Path, backend) -> Iterator[str]:
         yield base
 
 
+def worker_app_with_lock(tmp_path: Path, backend, lock) -> FastAPI:
+    """A worker app rendering under `lock`; the stand-in is visible only while it is built."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(api_module, "Lock", lambda: lock)
+        return create_worker_app(WorkerSettings.from_env(worker_env(tmp_path)), backend=backend)
+
+
 @contextmanager
 def api(tmp_path: Path, url: str, clock=time.time, **changes: str) -> Iterator[TestClient]:
     app = create_app(Settings.from_env(api_env(tmp_path, url, **changes), Role.API), clock=clock)
@@ -571,6 +808,38 @@ def test_walkthrough_submit_dispatch_poll_download_with_reference(tmp_path, monk
     assert headers["authorization"] == f"Bearer {PROVIDER_TOKEN}"
     assert headers["x-chriek-worker-token"] == WORKER_TOKEN
     assert "x-inference-id" not in headers  # only with CHRIEK_DISPATCH_ID_HEADER
+
+
+@needs_services
+def test_walkthrough_dispatches_straight_to_the_worker_invoke_route(tmp_path):
+    """No provider in between: CHRIEK_DISPATCH_URL is the worker's own `/invoke`."""
+    backend = CountingBackend()
+    with worker(tmp_path, backend) as base, api(tmp_path, f"{base}/invoke") as client:
+        job = wait_for(client, submit(client, **SMALL)["id"])
+        assert (job["status"], job["error"]) == ("succeeded", None)
+        [image] = job["images"]
+        status, png = fetch(image["url"])
+    assert status == 200
+    assert Image.open(io.BytesIO(png)).size == (16, 16)
+    assert backend.renders == 1
+
+
+@needs_services
+def test_worker_invocation_caps_every_body_after_its_token_check(tmp_path):
+    backend = CountingBackend()
+    app = create_worker_app(WorkerSettings.from_env(worker_env(tmp_path)), backend=backend)
+    multipart = {"Content-Type": "multipart/form-data; boundary=x"}
+    declared = {"Content-Length": str(MAX_BODY_BYTES + 1)}
+    chunks = [b" " * MIB] * 5  # the third chunk crosses the cap; two more stay unread
+    with TestClient(app):
+        for token in ({}, {"X-Chriek-Worker-Token": "wrong-token-0123456789abcdefghijklmnop"}):
+            for length in ({}, declared):
+                headers = multipart | token | length
+                assert asgi_request(app, chunks, headers, path="/invoke")[:2] == (401, 0)
+        authenticated = multipart | {"X-Chriek-Worker-Token": WORKER_TOKEN}
+        assert asgi_request(app, chunks, authenticated | declared, path="/invoke")[:2] == (413, 0)
+        assert asgi_request(app, chunks, authenticated, path="/invoke")[:2] == (413, 3)
+    assert backend.renders == 0
 
 
 @needs_services
@@ -726,7 +995,7 @@ def test_delivery_failure_fails_the_queued_job_without_secrets(tmp_path, caplog,
     expected = (
         f"dispatch failed: the worker endpoint answered HTTP {answer}"
         if answer
-        else "dispatch failed: the worker endpoint could not be reached (URLError)"
+        else "dispatch failed: the worker endpoint connection failed (ConnectionRefusedError)"
     )
     assert job["error"] == expected
     assert job["finished_at"] is not None
@@ -812,15 +1081,14 @@ class RecordingLock:
 
 
 @needs_services
-def test_one_worker_process_renders_one_job_at_a_time(tmp_path, monkeypatch):
+def test_one_worker_process_renders_one_job_at_a_time(tmp_path):
     lock = RecordingLock()
-    monkeypatch.setattr(api_module, "threading", SimpleNamespace(Lock=lambda: lock))
     backend = GatedBackend()
     results: dict[str, tuple[int, dict]] = {}
     with (
         serving(Provider(status=202).app) as provider_url,
         api(tmp_path, provider_url) as client,
-        worker(tmp_path, backend) as base,
+        serving(worker_app_with_lock(tmp_path, backend, lock)) as base,
     ):
         a = submit(client, prompt="job a", **SMALL)["id"]
         b = submit(client, prompt="job b", **SMALL)["id"]
@@ -862,12 +1130,11 @@ def with_thread_tokens(app, tokens: int):
 
 
 @needs_services
-def test_worker_health_answers_while_invocations_hold_every_thread(tmp_path, monkeypatch):
+def test_worker_health_answers_while_invocations_hold_every_thread(tmp_path):
     lock = RecordingLock()
-    monkeypatch.setattr(api_module, "threading", SimpleNamespace(Lock=lambda: lock))
     backend = GatedBackend()
     threads: list[threading.Thread] = []
-    app = create_worker_app(WorkerSettings.from_env(worker_env(tmp_path)), backend=backend)
+    app = worker_app_with_lock(tmp_path, backend, lock)
     with (
         serving(Provider(status=202).app) as provider_url,
         api(tmp_path, provider_url) as client,
@@ -978,8 +1245,9 @@ def test_unknown_commit_outcome_delivers_only_a_job_found_committed(
 
 
 @needs_services
-def test_delivery_failure_after_the_worker_ran_keeps_its_result(tmp_path):
+def test_delivery_failure_after_the_worker_ran_keeps_its_result(tmp_path, caplog):
     """A gateway that delivered the job but then answers 502 can't fail a finished job."""
+    caplog.set_level(logging.INFO)
     backend = CountingBackend()
     with worker(tmp_path, backend) as base:
         provider = Provider(status=502, forward_to=base)
@@ -988,6 +1256,10 @@ def test_delivery_failure_after_the_worker_ran_keeps_its_result(tmp_path):
     assert job["status"] == "succeeded"
     assert job["error"] is None
     assert backend.renders == 1
+    [record] = [r for r in caplog.records if r.name == dispatch_module.__name__]
+    assert record.levelno == logging.WARNING
+    assert "answered HTTP 502" in record.getMessage()
+    assert_no_dispatch_secrets(caplog.text)
 
 
 @needs_services

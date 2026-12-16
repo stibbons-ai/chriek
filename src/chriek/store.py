@@ -237,7 +237,8 @@ class JobStore:
             ).one_or_none()
 
     def status(self, job_id: str) -> str | None:
-        """Any owner's job status; for the serverless worker, which acts on a job ID alone."""
+        """Any owner's job status, by job ID alone: for callers with no owner to scope the read,
+        the serverless worker and `chriek api`'s check after an unknown commit outcome."""
         with self._session() as session:
             return session.scalar(select(Job.status).where(Job.id == job_id))
 

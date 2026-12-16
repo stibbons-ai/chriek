@@ -24,7 +24,7 @@ from conftest import (
 )
 from sqlalchemy import event, text
 
-from chriek.config import Settings
+from chriek.config import Role, Settings
 from chriek.store import JobStore
 
 
@@ -333,7 +333,7 @@ def test_admission_racing_an_uncommitted_admission_never_exceeds_the_cap(tmp_pat
     # Two stores, so two independent connection pools on one database. The first admission is
     # paused after its INSERT, before COMMIT; the second must not admit past it. A stricter
     # server default must not change that (a REPEATABLE READ snapshot predates the lock wait).
-    database = Settings.from_env(base_env(tmp_path)).database
+    database = Settings.from_env(base_env(tmp_path), Role.HOME).database
     if options:
         database = database.update_query_dict({"options": options})
     first, second = JobStore(database), JobStore(database)
@@ -371,7 +371,7 @@ JOB = {"prompt": "p", "image_count": 1, "width": 16, "height": 16, "seed": 1}
 
 
 def job_store(tmp_path) -> JobStore:
-    return JobStore(Settings.from_env(base_env(tmp_path)).database)
+    return JobStore(Settings.from_env(base_env(tmp_path), Role.HOME).database)
 
 
 def admit(store: JobStore, now: float, owner: str = "alice", cap: int = 2):
@@ -482,7 +482,7 @@ def test_expiring_one_queued_job_leaves_its_siblings_and_other_jobs_alone(tmp_pa
 
 
 def test_concurrent_admissions_reclaiming_stale_slots_never_exceed_the_cap(tmp_path):
-    database = Settings.from_env(base_env(tmp_path)).database
+    database = Settings.from_env(base_env(tmp_path), Role.HOME).database
     stores = [JobStore(database) for _ in range(2)]
     cap, attempts = 3, 16
     start = threading.Barrier(attempts)
@@ -511,7 +511,7 @@ def test_concurrent_admissions_reclaiming_stale_slots_never_exceed_the_cap(tmp_p
 def test_expiry_and_claim_racing_on_separate_connections_have_one_winner(tmp_path, winner, trigger):
     # The winner pauses before its COMMIT; the loser, on its own connection, must wait for it
     # and then find the job no longer queued.
-    database = Settings.from_env(base_env(tmp_path)).database
+    database = Settings.from_env(base_env(tmp_path), Role.HOME).database
     first, second = JobStore(database), JobStore(database)
     job_id = admit(second, 0.0, cap=1).id
     written, release = threading.Event(), threading.Event()

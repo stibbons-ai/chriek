@@ -7,7 +7,6 @@ import logging
 import re
 import secrets
 import struct
-import threading
 import time
 import uuid
 import zlib
@@ -16,6 +15,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Any
 
 from fastapi import (
@@ -44,7 +44,7 @@ from starlette.types import Message
 
 from chriek.auth import Authenticate, authenticator, worker_authenticator
 from chriek.backend import ImageBackend, create_backend
-from chriek.config import AuthMode, Dispatch, Limits, Settings, WorkerSettings
+from chriek.config import AuthMode, Dispatch, Limits, Role, Settings, WorkerSettings
 from chriek.dispatch import dispatch
 from chriek.images import LocalImages, S3Images, image_path, open_images
 from chriek.signing import UrlSigner
@@ -208,11 +208,24 @@ def create_app(
     backend: ImageBackend | None = None,
     clock: Callable[[], float] = time.time,
 ) -> FastAPI:
-    """Build the home-mode app (`chriek serve`), or the serverless API (`chriek api`) when
-    `settings.dispatch` is set. The serverless API constructs no model, runs no worker and
+    """Build the home-mode app (`chriek serve`) or the serverless API (`chriek api`), as
+    `settings.role` says. The serverless API constructs no model, runs no worker and
     recovers no running jobs: on the shared database those belong to workers elsewhere.
-    `backend` and `clock` are test seams; the commands omit them."""
-    if backend is None and settings.dispatch is None:
+    `backend` and `clock` are test seams; the commands omit them. The serverless API renders
+    nothing, so it refuses a `backend`."""
+    if settings.role not in (Role.HOME, Role.API):
+        raise ValueError(f"create_app builds chriek serve or api, not chriek {settings.role}")
+    # Role picks the local worker, dispatch delivers jobs: they must agree, or one job could
+    # render here and be dispatched too, or never be delivered at all.
+    serverless = settings.dispatch is not None, settings.queued_timeout_seconds is not None
+    if settings.role is Role.HOME and any(serverless):
+        raise ValueError("chriek serve settings take no dispatch and no queued timeout")
+    if settings.role is Role.API and not all(serverless):
+        raise ValueError("chriek api settings need a dispatch and a queued timeout")
+    if settings.role is Role.API:
+        if backend is not None:
+            raise ValueError("chriek api renders nothing: it takes no backend")
+    elif backend is None:
         backend = create_backend(settings.backend)
     # Both storage sides are checked before either is created: the database side here without
     # creating anything, then the image side by open_images (a local directory is checked and
@@ -223,7 +236,7 @@ def create_app(
     images = open_images(settings.storage, settings.url_ttl_seconds)
     store = JobStore(settings.database)
     worker = None
-    if settings.dispatch is None:
+    if settings.role is Role.HOME:
         try:
             worker = Worker(store, backend, images, clock, settings.job_timeout_seconds)
         except BaseException:
@@ -231,7 +244,9 @@ def create_app(
             raise
     signer = UrlSigner(settings.signing_secret)
     jobs = APIRouter(
-        route_class=_authenticated_route(authenticator(settings.auth_mode, settings.api_keys))
+        route_class=_authenticated_route(
+            authenticator(settings.auth_mode, settings.api_keys), multipart_uploads=True
+        )
     )
     Owner = Annotated[str, Depends(_owner)]
 
@@ -457,16 +472,21 @@ def create_worker_app(
     """Build `chriek worker`: each `POST /invoke` runs the one queued job it names, from the
     shared database and bucket, and answers with the job's status. `backend` and `clock` are
     test seams; the command omits them."""
+    if settings.role is not Role.WORKER:
+        raise ValueError(f"create_worker_app builds chriek worker, not chriek {settings.role}")
     if backend is None:
         backend = create_backend(settings.backend)
     images = open_images(settings.storage, 1)  # the worker presigns no download links
     store = JobStore(settings.database)
     worker = Worker(store, backend, images, clock, settings.job_timeout_seconds)
     # One render at a time per process: a second invocation waits, then reports the state its
-    # job reached, so a duplicate delivery returns the first delivery's outcome.
-    rendering = threading.Lock()
+    # job reached. A duplicate delivered to this process thus returns the first delivery's
+    # outcome; one delivered to another process may find the job still running.
+    rendering = Lock()
     invocations = APIRouter(
-        route_class=_authenticated_route(worker_authenticator(settings.worker_token))
+        route_class=_authenticated_route(
+            worker_authenticator(settings.worker_token), multipart_uploads=False
+        )
     )
 
     @asynccontextmanager
@@ -509,9 +529,10 @@ def create_worker_app(
     return app
 
 
-def _authenticated_route(authenticate: Authenticate) -> type[APIRoute]:
-    """Route class that authenticates, then caps bodies other than multipart `POST /jobs`
-    uploads, before the handler runs.
+def _authenticated_route(authenticate: Authenticate, *, multipart_uploads: bool) -> type[APIRoute]:
+    """Route class that authenticates, then caps bodies before the handler runs. With
+    `multipart_uploads` (the `/jobs` router), multipart `POST` bodies are job uploads, capped
+    by their own parser instead.
 
     `/jobs` streams and parses its body itself, so authenticating first means an
     unauthenticated client gets 401 without chriek reading, parsing or storing any upload.
@@ -524,7 +545,11 @@ def _authenticated_route(authenticate: Authenticate) -> type[APIRoute]:
             async def authenticated(request: Request) -> Response:
                 request.state.owner = authenticate(request)
                 content_type, _ = parse_options_header(request.headers.get("content-type", ""))
-                if request.method == "POST" and content_type == b"multipart/form-data":
+                if (
+                    multipart_uploads
+                    and request.method == "POST"
+                    and content_type == b"multipart/form-data"
+                ):
                     # Reference uploads: the multipart parser enforces `max_upload_bytes` (422).
                     return await handler(request)
                 try:
