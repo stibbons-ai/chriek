@@ -16,9 +16,10 @@ SCRIPT = ROOT / "scripts" / "check_direct_imports.py"
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
 
 
-def manifest(dev: str = '"pre-commit"', extra: str = "") -> str:
+def manifest(dev: str = '"pre-commit"', extra: str = "", runtime: str = "") -> str:
     return (
-        f'[project]\nname = "app"\ndependencies = []\n{extra}\n[dependency-groups]\ndev = [{dev}]\n'
+        f'[project]\nname = "app"\ndependencies = [{runtime}]\n{extra}\n'
+        f"[dependency-groups]\ndev = [{dev}]\n"
     )
 
 
@@ -63,18 +64,19 @@ def test_a_changed_file_importing_a_transitive_only_package_fails(repo: Path) ->
 
 
 @pytest.mark.parametrize(
-    ("dev", "extra", "code"),
+    ("dev", "extra", "runtime", "code"),
     [
         # Dependency group; the import name differs from the distribution name.
-        ('{include-group = "x"}, "PyYAML>=6; python_version >= \'3\'"', "", 0),
-        ('"pre-commit"', '[project.optional-dependencies]\nx = ["py-yaml", "pyyaml"]\n', 0),
-        ('"pre-commit", "py-yaml"', "", 1),  # a different distribution
+        ('{include-group = "x"}, "PyYAML>=6; python_version >= \'3\'"', "", "", 0),
+        ('"pre-commit"', '[project.optional-dependencies]\nx = ["py-yaml", "pyyaml"]\n', "", 0),
+        ('"pre-commit"', "", '"PyYAML"', 0),  # runtime dependencies
+        ('"pre-commit", "py-yaml"', "", "", 1),  # a different distribution
     ],
 )
-def test_only_a_direct_declaration_in_a_group_or_extra_passes(
-    repo: Path, dev: str, extra: str, code: int
+def test_only_a_direct_declaration_passes(
+    repo: Path, dev: str, extra: str, runtime: str, code: int
 ) -> None:
-    base = commit(repo, {"pyproject.toml": manifest(dev, extra)})
+    base = commit(repo, {"pyproject.toml": manifest(dev, extra, runtime)})
     commit(repo, {"a.py": "from yaml import safe_load\n"})
     assert check(repo, base).returncode == code
 

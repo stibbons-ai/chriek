@@ -7,11 +7,14 @@ license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
     "boto3>=1.44.11",
+    "botocore>=1.44.11",
     "fastapi>=0.162.4",
     "pillow>=13.0.0",
     "psycopg[binary]>=3.3.8",
+    "pydantic>=2.14.3",
     "python-multipart>=0.0.33",
     "sqlalchemy>=2.1.8",
+    "starlette>=1.10.0",
     "uvicorn>=0.54.0",
 ]
 
@@ -39,6 +42,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "anyio>=4.16.0",
     "httpx2>=2.16.0",
     "jscpd==5.4.3",
     "packaging>=26.3",
@@ -46,6 +50,7 @@ dev = [
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
     "pyyaml>=6.0.3",
+    "requests>=2.34.2",
     "ruff>=0.17.4",
 ]
 
