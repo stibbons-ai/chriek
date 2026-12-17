@@ -36,7 +36,7 @@ from sqlalchemy.orm import Session
 
 from chriek.api import create_app
 from chriek.backend import FakeBackend
-from chriek.config import Role, Settings
+from chriek.config import Role, Settings, http_origin
 
 POSTGRES_URL = os.environ.get("CHRIEK_TEST_POSTGRES_URL")
 S3_URL = os.environ.get("CHRIEK_TEST_S3_URL")
@@ -83,7 +83,7 @@ def s3_env(prefix: str) -> dict[str, str]:
     parts = urlsplit(S3_URL)
     return {
         "CHRIEK_STORAGE": "s3",
-        "CHRIEK_S3_ENDPOINT_URL": f"{parts.scheme}://{parts.hostname}:{parts.port}",
+        "CHRIEK_S3_ENDPOINT_URL": http_origin(parts),  # the origin pytest_checked.py probes
         "CHRIEK_S3_BUCKET": S3_BUCKET,
         "CHRIEK_S3_PREFIX": prefix,
         "CHRIEK_S3_ACCESS_KEY_ID": parts.username,
