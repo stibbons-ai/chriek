@@ -364,7 +364,11 @@ def test_an_unassignable_alert_fails_the_notification(github: FakeGitHub, setup:
     if setup == "owned":
         github.owned(run=1)
     github.drop_assignees = True
-    assert notify(github, "vulnerable", run=2) != 0
+    result = run_notify(github, "vulnerable", run=2)
+    [alert] = owned_open(github)
+    assert_failed_with_annotation(
+        result, rf"alert #{alert['number']} could not be assigned to dVelopment$"
+    )
     # The alert itself still records the failure.
     assert alert["body"].startswith(MARKER.format(run=2, attempt=1))
 
