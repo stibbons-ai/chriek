@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
@@ -544,26 +544,38 @@ def _database(env: Mapping[str, str]) -> Path | URL:
     raw = env.get("CHRIEK_DATABASE_URL")
     if raw is None:
         return Path(env.get("CHRIEK_DB_PATH", "chriek-data/chriek.db"))
-    # The URL carries the database password: errors name the variable, never the value.
-    # A raw `@` outside the authority (a second one, or one after the first `/` or `?` past
-    # `://`) makes the parser split credentials into host or database names, which drivers echo.
-    if raw.count("@") > 1 or re.search(r"://[^/?]*[/?].*@", raw, re.DOTALL):
-        raise ConfigError(
-            "CHRIEK_DATABASE_URL must percent-encode every @ as %40, except the one before the host"
-        )
     try:
-        url = make_url(raw)
-    except ArgumentError, ValueError:
-        raise ConfigError("CHRIEK_DATABASE_URL is not a valid database URL") from None
+        url = parse_postgres_url(raw)
+    except ValueError as error:
+        raise ConfigError(f"CHRIEK_DATABASE_URL {error}") from None
     if url.drivername not in POSTGRES_DRIVERS:
         raise ConfigError(
             "CHRIEK_DATABASE_URL must start with postgresql:// or postgresql+psycopg://"
         )
-    if not all(_is_conninfo_text(text) for text in _url_texts(url)):
-        raise ConfigError(
-            "CHRIEK_DATABASE_URL must not contain NUL characters (also as %00) or raw invalid UTF-8"
-        )
     return url
+
+
+def parse_postgres_url(raw: str) -> URL:
+    """A database URL whose driver-visible text libpq can take; the driver is the caller's
+    choice. ValueError messages follow the setting's name and never quote the value, which
+    carries the database password (also scripts/pytest_checked.py)."""
+    # A raw `@` outside the authority (a second one, or one after the first `/` or `?` past
+    # `://`) makes the parser split credentials into host or database names, which drivers echo.
+    if raw.count("@") > 1 or re.search(r"://[^/?]*[/?].*@", raw, re.DOTALL):
+        raise ValueError("must percent-encode every @ as %40, except the one before the host")
+    try:
+        url = make_url(raw)
+    except ArgumentError, ValueError:
+        raise ValueError("is not a valid database URL") from None
+    if not all(_is_conninfo_text(text) for text in _url_texts(url)):
+        raise ValueError("must not contain NUL characters (also as %00) or raw invalid UTF-8")
+    return url
+
+
+def http_origin(parts: SplitResult) -> str:
+    """scheme://host:port of a parsed http(s) URL, without credentials or path; IPv6 bracketed."""
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    return f"{parts.scheme}://{host}:{parts.port}"
 
 
 def _url_texts(url: URL) -> Iterator[str]:

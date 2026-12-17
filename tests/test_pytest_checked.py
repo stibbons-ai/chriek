@@ -12,7 +12,10 @@ import threading
 import time
 from pathlib import Path
 
+import conftest
 import pytest
+
+from chriek.config import ConfigError, Role, Settings
 
 pytestmark = [pytest.mark.sqlite, pytest.mark.local_storage]
 
@@ -131,6 +134,8 @@ def world(tmp_path: Path) -> World:
             ["-q -h 127.0.0.1 -p 55432 -U chriek -t 1"],
             [],
         ),
+        # libpq's default host and port, as the test engine gets them.
+        ({"CHRIEK_TEST_POSTGRES_URL": "postgresql:///db"}, ["-q -t 1"], []),
         (
             {"CHRIEK_TEST_POSTGRES_URL": POSTGRES, "CHRIEK_TEST_S3_URL": S3},
             ["-q -h 127.0.0.1 -p 55432 -U chriek -t 1"],
@@ -274,11 +279,11 @@ def test_a_hanging_probe_is_cut_off_within_the_wait(world):
         ),
         (
             {"CHRIEK_TEST_POSTGRES_URL": f"postgresql://u:{SECRET}@h:notaport/db"},
-            "CHRIEK_TEST_POSTGRES_URL is not a database URL",
+            "CHRIEK_TEST_POSTGRES_URL is not a valid database URL",
         ),
         (
             {"CHRIEK_TEST_POSTGRES_URL": f"not a url {SECRET}"},
-            "CHRIEK_TEST_POSTGRES_URL is not a database URL",
+            "CHRIEK_TEST_POSTGRES_URL is not a valid database URL",
         ),
         *(
             (
@@ -293,8 +298,8 @@ def test_a_hanging_probe_is_cut_off_within_the_wait(world):
         ),
         (
             {"CHRIEK_TEST_POSTGRES_URL": f"postgresql://u%00x:{SECRET}@127.0.0.1:55432/db"},
-            "CHRIEK_TEST_POSTGRES_URL must not contain NUL characters (also as %00) in its user, "
-            "host or port",
+            "CHRIEK_TEST_POSTGRES_URL must not contain NUL characters (also as %00) or raw "
+            "invalid UTF-8",
         ),
         (
             {"CHRIEK_TEST_S3_URL": ""},
@@ -306,7 +311,7 @@ def test_a_hanging_probe_is_cut_off_within_the_wait(world):
                     f"postgresql://u:{SECRET}@/db?host=h1&host=h2&port=1&port=2&port=3"
                 )
             },
-            "CHRIEK_TEST_POSTGRES_URL is not a database URL",
+            "CHRIEK_TEST_POSTGRES_URL is not a valid database URL",
         ),
         *(
             (
@@ -350,13 +355,14 @@ def test_missing_probe_tools_are_reported_per_service(world, tmp_path):
     assert world.runs() == 0
 
 
-def test_real_curl_checks_the_origin_health_without_credentials(world):
+@pytest.mark.parametrize("status", [200, 503])
+def test_real_curl_checks_the_origin_health_without_credentials(world, status):
     requests = []
 
     class Health(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             requests.append((self.path, self.headers.get("Authorization")))
-            self.send_response(200 if self.path == "/health" else 404)
+            self.send_response(status if self.path == "/health" else 404)
             self.end_headers()
 
         def log_message(self, *args):
@@ -364,14 +370,247 @@ def test_real_curl_checks_the_origin_health_without_credentials(world):
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    # No user .curlrc, and loopback bypasses any proxy: a dead one here proves the bypass.
+    config = world.root / "curl-config"
+    config.mkdir()
+    isolated = {
+        **{name: str(config) for name in ("CURL_HOME", "XDG_CONFIG_HOME", "HOME")},
+        **{name: "http://127.0.0.1:9" for name in ("http_proxy", "HTTP_PROXY", "ALL_PROXY")},
+        **{name: "127.0.0.1,localhost" for name in ("NO_PROXY", "no_proxy")},
+    }
     try:
         (world.bin / "curl").unlink()
         port = server.server_address[1]
         url = f"http://AKSENTINEL:{SECRET}@127.0.0.1:{port}/chriek-test/sub"
-        result = world.run({"CHRIEK_TEST_S3_URL": url})
+        result = world.run(isolated | {"CHRIEK_TEST_S3_URL": url})
     finally:
         server.shutdown()
         server.server_close()
+    assert requests
+    assert set(requests) == {("/health", None)}
+    if status == 200:
+        assert result.returncode == 0, result.stderr
+        assert len(requests) == 1
+        assert world.runs() == 1
+    else:
+        assert result.returncode == 1
+        assert "(curl exit status 22)" in result.stderr
+        assert world.runs() == 0
+
+
+@pytest.mark.parametrize("option", ["service=demo", "hostaddr=127.0.0.2"])
+def test_postgres_targets_libpq_would_resolve_elsewhere_are_refused_unprobed(world, option):
+    url = f"postgresql://chriek:{SECRET}@127.0.0.1:55432/db?{option}"
+    result = world.run({"CHRIEK_TEST_POSTGRES_URL": url})
+    assert result.returncode == 1
+    name = option.partition("=")[0]
+    assert result.stderr.splitlines() == [
+        f"pytest not started: CHRIEK_TEST_POSTGRES_URL sets the query option {name}, which "
+        "this preflight cannot probe: use host and port instead, or run pytest directly"
+    ]
+    assert world.calls("pg_isready") == []
+    assert world.runs() == 0
+
+
+def test_ipv6_s3_endpoint_is_the_origin_the_probe_checks(world, monkeypatch):
+    url = f"http://AKSENTINEL:{SECRET}@[::1]:9000/chriek-test"
+    monkeypatch.setattr(conftest, "S3_URL", url)
+    assert conftest.s3_env("p")["CHRIEK_S3_ENDPOINT_URL"] == "http://[::1]:9000"
+    result = world.run({"CHRIEK_TEST_S3_URL": url})
     assert result.returncode == 0, result.stderr
-    assert requests == [("/health", None)]
-    assert world.runs() == 1
+    assert world.calls("curl") == ["-fsS --max-time 1 http://[::1]:9000/health"]
+    assert "S3 at [::1]:9000 is ready" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("break_tool", "message"),
+    [
+        (
+            lambda tool: tool.unlink(),
+            "cannot run pg_isready (PostgreSQL client tools); install it or unset "
+            "CHRIEK_TEST_POSTGRES_URL to test without PostgreSQL",
+        ),
+        (
+            lambda tool: tool.chmod(0o644),
+            "cannot run pg_isready (PostgreSQL client tools) (Permission denied); repair the "
+            "pg_isready on PATH or unset CHRIEK_TEST_POSTGRES_URL to test without PostgreSQL",
+        ),
+        (
+            lambda tool: tool.write_text("not a program\n"),
+            "cannot run pg_isready (PostgreSQL client tools) (Exec format error); repair the "
+            "pg_isready on PATH or unset CHRIEK_TEST_POSTGRES_URL to test without PostgreSQL",
+        ),
+        (
+            # Installed, but the kernel reports ENOENT for its missing interpreter.
+            lambda tool: tool.write_text("#!/nonexistent/sh\nexit 0\n"),
+            "cannot run pg_isready (PostgreSQL client tools) (interpreter or loader not found); "
+            "repair the pg_isready on PATH or unset CHRIEK_TEST_POSTGRES_URL to test without "
+            "PostgreSQL",
+        ),
+    ],
+    ids=["missing", "permission", "format", "interpreter"],
+)
+def test_unusable_probe_tools_fail_closed_with_safe_advice(world, break_tool, message):
+    break_tool(world.bin / "pg_isready")
+    # Only the broken tool's directory: a working pg_isready later on PATH would run instead.
+    result = world.run({"CHRIEK_TEST_POSTGRES_URL": POSTGRES}, path=str(world.bin))
+    assert result.returncode == 1
+    assert result.stderr.splitlines() == [
+        f"pytest not started: CHRIEK_TEST_POSTGRES_URL: {message}"
+    ]
+    assert str(world.root) not in result.stderr
+    assert world.runs() == 0
+
+
+@pytest.fixture
+def preflight(monkeypatch):
+    """The script's module in-process, with no CHRIEK_TEST_* setting of this run."""
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import pytest_checked
+
+    for setting in pytest_checked.SETTINGS:
+        monkeypatch.delenv(setting, raising=False)
+    return pytest_checked
+
+
+class Clock:
+    """A fake monotonic clock; each probe tool call takes its tool's duration and fails,
+    unless the tool is in `ready`."""
+
+    def __init__(self, durations: dict[str, float], ready: tuple[str, ...] = ()) -> None:
+        self.now = 0.0
+        self.durations = durations
+        self.ready = ready
+        self.events: list[tuple] = []  # ("sleep", seconds) or (tool, start, tool timeout, wait)
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.events.append(("sleep", seconds))
+        self.now += seconds
+
+    def run(self, command, *, timeout, **_):
+        flag = "-t" if command[0] == "pg_isready" else "--max-time"
+        self.events.append((command[0], self.now, int(command[command.index(flag) + 1]), timeout))
+        self.now += self.durations[command[0]]
+        return subprocess.CompletedProcess(command, 0 if command[0] in self.ready else 2)
+
+
+@pytest.fixture
+def clock(preflight, monkeypatch):
+    def make(durations: dict[str, float], ready: tuple[str, ...] = ()) -> Clock:
+        fake = Clock(durations, ready)
+        monkeypatch.setattr(preflight, "time", fake)
+        monkeypatch.setattr(preflight.subprocess, "run", fake.run)
+        return fake
+
+    return make
+
+
+def test_attempts_get_bounded_timeouts_and_failed_rounds_pause(preflight, clock, monkeypatch):
+    monkeypatch.setenv("CHRIEK_TEST_POSTGRES_URL", POSTGRES)
+    fake = clock({"pg_isready": 0.7})
+    failures = preflight.check()
+    deadline, limit = preflight.TOTAL_WAIT, preflight.PROBE_TIMEOUT
+    calls = fake.events[0::2]
+    assert len(calls) > 2
+    assert all(tool == "pg_isready" for tool, *_ in calls)
+    # A pause between every two attempts, none after the last.
+    assert fake.events[1::2] == [("sleep", preflight.RETRY_INTERVAL)] * (len(calls) - 1)
+    for _, start, timeout, wait in calls:
+        assert start < deadline
+        # Positive, at most the per-attempt limit, and the remaining budget rounded up.
+        assert 1 <= timeout <= limit
+        assert timeout < deadline - start + 1
+        assert wait == timeout + 1
+    assert calls[-1][2] < limit  # the last attempt had less than the limit left
+    assert failures == [
+        "CHRIEK_TEST_POSTGRES_URL: PostgreSQL at 127.0.0.1:55432 not ready within 30s "
+        "(pg_isready exit status 2); start it, or unset CHRIEK_TEST_POSTGRES_URL to test "
+        "without it"
+    ]
+
+
+def test_no_retry_once_the_deadline_passes_mid_round(preflight, clock, monkeypatch):
+    monkeypatch.setenv("CHRIEK_TEST_POSTGRES_URL", POSTGRES)
+    monkeypatch.setenv("CHRIEK_TEST_S3_URL", S3)
+    # Rounds start every 4.5s; the one at 27s ends its PostgreSQL attempt at the 30s deadline.
+    fake = clock({"pg_isready": 3.0, "curl": 0.5})
+    failures = preflight.check()
+    calls = [event for event in fake.events if event[0] != "sleep"]
+    assert all(start < preflight.TOTAL_WAIT for _, start, *_ in calls)
+    assert [call[:2] for call in calls[-2:]] == [("curl", 25.5), ("pg_isready", 27.0)]
+    assert failures == [
+        "CHRIEK_TEST_POSTGRES_URL: PostgreSQL at 127.0.0.1:55432 not ready within 30s "
+        "(pg_isready exit status 2); start it, or unset CHRIEK_TEST_POSTGRES_URL to test "
+        "without it",
+        "CHRIEK_TEST_S3_URL: S3 at 127.0.0.1:59000 not ready within 30s (curl exit status 2); "
+        "start it, or unset CHRIEK_TEST_S3_URL to test without it",
+    ]
+
+
+def test_a_service_first_reached_after_the_deadline_still_gets_one_attempt(
+    preflight, clock, monkeypatch, capsys
+):
+    monkeypatch.setenv("CHRIEK_TEST_POSTGRES_URL", POSTGRES)
+    monkeypatch.setenv("CHRIEK_TEST_S3_URL", S3)
+    # PostgreSQL's first attempt outlasts the whole wait; S3 has not been tried yet.
+    fake = clock({"pg_isready": preflight.TOTAL_WAIT + 1, "curl": 0.0}, ready=("curl",))
+    failures = preflight.check()
+    # One attempt each, no pause or retry; the late one still gets a positive timeout.
+    assert fake.events == [
+        ("pg_isready", 0.0, preflight.PROBE_TIMEOUT, preflight.PROBE_TIMEOUT + 1),
+        ("curl", preflight.TOTAL_WAIT + 1, 1, 2),
+    ]
+    assert "S3 at 127.0.0.1:59000 is ready" in capsys.readouterr().err
+    assert failures == [
+        "CHRIEK_TEST_POSTGRES_URL: PostgreSQL at 127.0.0.1:55432 not ready within 30s "
+        "(pg_isready exit status 2); start it, or unset CHRIEK_TEST_POSTGRES_URL to test "
+        "without it"
+    ]
+
+
+# One table for both PostgreSQL URL readers: None means valid, else the error after the setting.
+AT = "must percent-encode every @ as %40, except the one before the host"
+CONNINFO = "must not contain NUL characters (also as %00) or raw invalid UTF-8"
+POSTGRES_URLS = [
+    (f"postgresql://u:{SECRET}@h:notaport/db", "is not a valid database URL"),
+    (f"not a url {SECRET}", "is not a valid database URL"),
+    (f"postgresql://u:pw@{SECRET}@h/db", AT),
+    (f"postgresql://u:pw/{SECRET}@h/db", AT),
+    (f"postgresql://h?user=u&password=pw@{SECRET}", AT),
+    (f"postgresql://u%00:{SECRET}@h/db", CONNINFO),
+    (f"postgresql://u\udcff:{SECRET}@h/db", CONNINFO),
+    (f"postgresql://u:{SECRET}%00@h/db", CONNINFO),
+    (f"postgresql://u:{SECRET}\udcff@h/db", CONNINFO),
+    (f"postgresql://u:{SECRET}@h\udcff/db", CONNINFO),
+    (f"postgresql://u:{SECRET}@h/d%00b", CONNINFO),
+    (f"postgresql://u:{SECRET}@h/d\udcffb", CONNINFO),
+    (f"postgresql://u:{SECRET}@h/db?app%00name=x", CONNINFO),
+    (f"postgresql://u:{SECRET}@h/db?application_name=a\udcffb", CONNINFO),
+    (f"postgresql://u:{SECRET}@h/db?options=a&options=b%00", CONNINFO),
+    (f"postgresql://u:{SECRET}@h/db?options=a&options=b\udcff", CONNINFO),
+    (f"postgresql://u:{SECRET}%40x@127.0.0.1:55432/db", None),
+    (f"postgresql+psycopg://u:{SECRET}%2Fx%3F@127.0.0.1/db", None),
+]
+
+
+@pytest.mark.parametrize(("url", "error"), POSTGRES_URLS)
+def test_application_config_and_preflight_share_postgres_url_rules(
+    preflight, clock, monkeypatch, tmp_path, url, error
+):
+    env = conftest.base_env(tmp_path) | {"CHRIEK_DATABASE_URL": url}
+    monkeypatch.setenv("CHRIEK_TEST_POSTGRES_URL", url)
+    fake = clock({"pg_isready": 0.0})
+    if error is None:
+        password = Settings.from_env(env, Role.HOME).database.password
+        assert password.startswith(SECRET) and password != SECRET
+        preflight.check()
+        assert fake.events  # probed
+        return
+    with pytest.raises(ConfigError) as raised:
+        Settings.from_env(env, Role.HOME)
+    assert str(raised.value) == f"CHRIEK_DATABASE_URL {error}"
+    assert preflight.check() == [f"CHRIEK_TEST_POSTGRES_URL {error}"]
+    assert fake.events == []  # never probed

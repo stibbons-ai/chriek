@@ -5,8 +5,8 @@ Usage: uv run python scripts/pytest_checked.py [pytest arguments]
 Probes, like CI's service health checks, each configured service: CHRIEK_TEST_POSTGRES_URL
 with `pg_isready`, CHRIEK_TEST_S3_URL with `curl -fsS` against the endpoint's `/health`.
 Unset settings are not probed. Starting services get about TOTAL_WAIT seconds to become ready.
-If any configured service is invalid, missing its probe tool or not ready, this exits 1 with
-one line per failing service and pytest does not run; otherwise it replaces itself with
+If any configured service is invalid, its probe tool cannot run or it is not ready, this exits 1
+with one line per failing service and pytest does not run; otherwise it replaces itself with
 `python -m pytest [pytest arguments]`, so pytest's exit status is the result.
 
 Diagnostics never include credentials, URLs or probe output.
@@ -14,7 +14,7 @@ Diagnostics never include credentials, URLs or probe output.
 
 import math
 import os
-import re
+import shutil
 import subprocess
 import sys
 import time
@@ -22,8 +22,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
+
+from chriek.config import http_origin, parse_postgres_url
 
 SETTINGS = ("CHRIEK_TEST_POSTGRES_URL", "CHRIEK_TEST_S3_URL")
 TOTAL_WAIT = 30.0
@@ -41,24 +42,22 @@ class Probe:
 
 
 def postgres_probe(value: str) -> Probe:
-    # Mirrors src/chriek/config.py:_database: a raw `@` outside the authority makes the parser
-    # split the password into host or database names, which the probe would receive and print.
-    if value.count("@") > 1 or re.search(r"://[^/?]*[/?].*@", value, re.DOTALL):
-        raise ValueError("must percent-encode every @ as %40, except the one before the host")
-    try:
-        url = make_url(value)
-    except ArgumentError, ValueError:
-        raise ValueError("is not a database URL") from None
+    url = parse_postgres_url(value)
     if url.get_backend_name() != "postgresql":
         raise ValueError("is not a postgresql:// URL")
+    # libpq resolves these to a target the probe arguments below would not name.
+    for option in ("service", "hostaddr"):
+        if option in url.query:
+            raise ValueError(
+                f"sets the query option {option}, which this preflight cannot probe: use host "
+                "and port instead, or run pytest directly"
+            )
     try:
         # The dialect's connect arguments, as the test engine gets them (query hosts, host:port).
         params = url.get_dialect()().create_connect_args(url)[1]
     except ArgumentError, ValueError:
-        raise ValueError("is not a database URL") from None
+        raise ValueError("is not a valid database URL") from None
     host, port, user = (str(params.get(key) or "") for key in ("host", "port", "user"))
-    if "\0" in host + port + user:  # subprocess cannot pass NUL in an argument
-        raise ValueError("must not contain NUL characters (also as %00) in its user, host or port")
     args = [*(["-h", host] if host else []), *(["-p", port] if port else [])]
     if user:
         args += ["-U", user]
@@ -87,12 +86,11 @@ def s3_probe(value: str) -> Probe:
         and parts.path.strip("/")
     ):
         raise invalid
-    # The origin tests/conftest.py gives the S3 client, without credentials or bucket.
-    origin = f"{parts.scheme}://{parts.hostname}:{port}"
+    origin = http_origin(parts)  # as tests/conftest.py gives the S3 client
     return Probe(
         "CHRIEK_TEST_S3_URL",
         "S3",
-        f"{parts.hostname}:{port}",
+        origin.partition("://")[2],
         "curl",
         lambda timeout: ["curl", "-fsS", "--max-time", str(timeout), f"{origin}/health"],
     )
@@ -140,13 +138,29 @@ def check() -> list[str]:
     deadline = time.monotonic() + TOTAL_WAIT
     while True:
         for probe in list(pending):
+            # Every probe gets its first attempt; a retry needs time left, even mid-round.
+            if pending[probe] is not None and time.monotonic() >= deadline:
+                continue
             try:
                 pending[probe] = attempt(probe, deadline, env)
-            except OSError:
-                failures.append(
-                    f"{probe.setting}: cannot run {probe.tool}; install it or unset "
-                    f"{probe.setting} to test without {probe.service}"
-                )
+            except OSError as error:
+                tool = probe.tool.split()[0]
+                missing = isinstance(error, FileNotFoundError)
+                if missing and not shutil.which(tool, path=env.get("PATH")):
+                    failures.append(
+                        f"{probe.setting}: cannot run {probe.tool}; install it or unset "
+                        f"{probe.setting} to test without {probe.service}"
+                    )
+                else:
+                    # ENOENT for a tool on PATH: its interpreter or loader is missing.
+                    # strerror names the cause, never the path or credentials.
+                    cause = os.strerror(error.errno)
+                    if missing:
+                        cause = "interpreter or loader not found"
+                    failures.append(
+                        f"{probe.setting}: cannot run {probe.tool} ({cause}); repair the "
+                        f"{tool} on PATH or unset {probe.setting} to test without {probe.service}"
+                    )
                 del pending[probe]
                 continue
             if pending[probe] is None:
