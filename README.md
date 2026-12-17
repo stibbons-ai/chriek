@@ -594,19 +594,23 @@ Application tests drive chriek through its HTTP API and the installed `chriek` c
 The suite runs on SQLite by default. To run it against Postgres as CI does, point `CHRIEK_TEST_POSTGRES_URL` at a disposable server with a superuser (or a role allowed to create databases). Each test creates its own `chriek_test_<random>` database and drops it afterwards; the fixtures drop no other database. Tests marked `sqlite` (in-memory, file-path, SQLite file privacy, write-lock, index-catalog and pre-Postgres schema behaviour) stay on SQLite. Postgres-only cases (a server-dropped connection during a render, client-encoding overrides and a stricter isolation default) are skipped on SQLite. With Docker:
 
 ```sh
-docker run --rm -d --name chriek-test-postgres -e POSTGRES_PASSWORD=chriek -p 127.0.0.1:55432:5432 postgres:18
 (
-  for _ in $(seq 30); do
-    docker exec chriek-test-postgres pg_isready -q -t 2 -h 127.0.0.1 -U postgres && exit 0
-    sleep 1
-  done
-  echo "Postgres in chriek-test-postgres not ready; not running pytest" >&2
-  exit 1
-) && uv run pytest && CHRIEK_TEST_POSTGRES_URL=postgresql://postgres:chriek@127.0.0.1:55432/postgres uv run pytest
-docker stop chriek-test-postgres   # --rm deletes the container and its data
+  docker run --rm -d --name chriek-test-postgres -e POSTGRES_PASSWORD=chriek -p 127.0.0.1:55432:5432 postgres:18 || exit
+  (
+    for _ in $(seq 30); do
+      docker exec chriek-test-postgres pg_isready -q -t 2 -h 127.0.0.1 -U postgres && exit 0
+      sleep 1
+    done
+    echo "Postgres in chriek-test-postgres not ready; not running pytest" >&2
+    exit 1
+  ) && uv run pytest && CHRIEK_TEST_POSTGRES_URL=postgresql://postgres:chriek@127.0.0.1:55432/postgres uv run pytest
+  rc=$?
+  docker stop chriek-test-postgres   # --rm deletes the container and its data
+  exit "$rc"
+)
 ```
 
-This route runs pytest directly, not through the preflight above, and checks readiness with the container's own `pg_isready`, so the host needs only Docker and `uv`, no PostgreSQL client tools. The check connects over TCP to `127.0.0.1` inside the container: the image's initialization server listens only on its Unix socket, so only the final server answers. Each attempt gets 2 seconds, and after 30 attempts (about 90 seconds) the check gives up and pytest does not run. The last line removes the container either way.
+This route runs pytest directly, not through the preflight above, and checks readiness with the container's own `pg_isready`, so the host needs only Docker and `uv`, no PostgreSQL client tools. The check connects over TCP to `127.0.0.1` inside the container: the image's initialization server listens only on its Unix socket, so only the final server answers. The check makes 30 attempts one second apart; each `pg_isready` waits at most 2 seconds for a connection, so it gives up after about 90 seconds plus the time each `docker exec` takes, which the check does not bound. If it gives up, pytest does not run. If `docker run` fails (for example, because a container with that name already exists), the block stops without probing or stopping any container. Otherwise it stops its container either way, and the block's exit status is that of the readiness check or the first failing pytest run, not the cleanup's.
 
 Images go to local storage by default. To run the suite against an S3-compatible service as CI does, set `CHRIEK_TEST_S3_URL=http://<access key>:<secret>@<host>:<port>/<bucket>` (the bucket is created if missing). Each test stores below its own `chriek-test/<random>` prefix and deletes only that prefix's objects afterwards. Tests marked `local_storage` (file privacy, chriek's own download route, local paths) keep local images. The service-backed cases in `tests/test_s3.py` cover presigned links, expiry, tampering and object cleanup and are skipped without the variable; configuration and stubbed cases still run. CI uses RustFS:
 
