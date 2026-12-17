@@ -599,13 +599,17 @@ def test_every_role_refuses_a_padded_host(tmp_path, role, host):
         ROLE_SETTINGS[role](tmp_path, {"CHRIEK_HOST": host})
 
 
-@pytest.mark.parametrize("host", ["img-host.example", "192.0.2.10", "::1", "fe80::1"])
+@pytest.mark.parametrize(
+    "host", ["img-host.example", "Img-Host.Example", "192.0.2.10", "::1", "fe80::1"]
+)
 @pytest.mark.parametrize("role", ROLE_SETTINGS)
 def test_every_role_keeps_a_valid_host_verbatim(tmp_path, role, host):
     assert ROLE_SETTINGS[role](tmp_path, {"CHRIEK_HOST": host}).host == host
 
 
 @pytest.mark.parametrize("role", ROLE_SETTINGS)
+@pytest.mark.sqlite
+@pytest.mark.local_storage
 def test_every_role_logs_an_ipv6_bind_address_in_brackets(tmp_path, monkeypatch, caplog, role):
     for name in [name for name in os.environ if name.upper().startswith("CHRIEK_")]:
         monkeypatch.delenv(name)
@@ -614,7 +618,9 @@ def test_every_role_logs_an_ipv6_bind_address_in_brackets(tmp_path, monkeypatch,
     ).items():
         monkeypatch.setenv(name, value)
     app = FastAPI()
-    for name in ("create_app", "create_worker_app"):  # each opens the database and the bucket
+    # Stubbed: every role's real app opens the database and image storage (serve and worker
+    # also construct their backend).
+    for name in ("create_app", "create_worker_app"):
         monkeypatch.setattr(cli_module, name, lambda *_: app)
     served: list[tuple[FastAPI, dict]] = []
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: served.append((app, kw)))
