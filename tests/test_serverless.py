@@ -358,7 +358,8 @@ def test_api_role_settings_carry_dispatch_headers(tmp_path):
 
 
 class RecordingStore:
-    """Answers `fail_queued` as if the job were still queued (`queued`) or already claimed."""
+    """Answers `fail_queued` as if the job were still queued (`queued`) or had already left
+    `queued`, claimed by a worker or failed by queued expiry."""
 
     def __init__(self, queued: bool) -> None:
         self.queued = queued
@@ -795,6 +796,25 @@ def post_invoke(base: str, payload: dict, token: str = WORKER_TOKEN) -> tuple[in
         return error.code, json.loads(error.read())
 
 
+def post_jobs(base: str, prompt: str = "x") -> tuple[int, dict]:
+    """Submit one small job as Alice over real HTTP; an error answer raises `HTTPError`."""
+    request = urllib.request.Request(  # noqa: S310 - loopback test server
+        f"{base}/jobs",
+        data=json.dumps({"prompt": prompt} | SMALL).encode(),
+        headers={"Content-Type": "application/json"} | ALICE,
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310
+        return response.status, json.loads(response.read())
+
+
+def get_job(base: str, job_id: str) -> dict:
+    """Poll Alice's job over real HTTP; an error answer raises `HTTPError`."""
+    request = urllib.request.Request(f"{base}/jobs/{job_id}", headers=ALICE)  # noqa: S310
+    with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310 - loopback
+        return json.loads(response.read())
+
+
 @contextmanager
 def worker(tmp_path: Path, backend) -> Iterator[str]:
     app = create_worker_app(WorkerSettings.from_env(worker_env(tmp_path)), backend=backend)
@@ -1094,15 +1114,8 @@ def test_submission_answers_202_while_the_provider_still_holds_the_delivery(tmp_
         with serving(provider.app) as provider_url:
             app = create_app(Settings.from_env(api_env(tmp_path, provider_url), Role.API))
             with serving(app) as base:
-                request = urllib.request.Request(  # noqa: S310 - loopback test server
-                    f"{base}/jobs",
-                    data=json.dumps({"prompt": "x"} | SMALL).encode(),
-                    headers={"Content-Type": "application/json"} | ALICE,
-                    method="POST",
-                )
                 # A dispatch before the response would hold this request until the gate opens.
-                with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310
-                    status, job = response.status, json.loads(response.read())
+                status, job = post_jobs(base)
                 assert (status, job["status"]) == (202, "queued")
                 assert not gate.is_set()
 
@@ -1220,14 +1233,7 @@ def test_api_health_answers_while_dispatches_hold_every_thread(tmp_path):
         with serving(with_thread_tokens(app, 2)) as base:
             try:
                 for _ in range(2):  # each accepted job's dispatch then holds one of the 2 tokens
-                    request = urllib.request.Request(  # noqa: S310 - loopback test server
-                        f"{base}/jobs",
-                        data=json.dumps({"prompt": "a lighthouse"} | SMALL).encode(),
-                        headers=ALICE | {"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310
-                        assert response.status == 202
+                    assert post_jobs(base, "a lighthouse")[0] == 202
                 for _ in range(2):
                     assert provider.arrived.acquire(timeout=10), "dispatch never arrived"
                 with urllib.request.urlopen(f"{base}/health", timeout=3) as response:  # noqa: S310
@@ -1521,15 +1527,27 @@ def test_a_poll_that_cannot_record_the_queued_expiry_reports_the_job_as_read(
     ):
         job_id = submit(client, **SMALL)["id"]
         clock.advance(61)
-        monkeypatch.setattr(JobStore, "fail_queued_timed_out", _connection_lost)
-
-        polled = client.get(f"/jobs/{job_id}", headers=ALICE)
+        with monkeypatch.context() as patch:
+            patch.setattr(JobStore, "fail_queued_timed_out", _connection_lost)
+            polled = client.get(f"/jobs/{job_id}", headers=ALICE)
 
         assert polled.status_code == 200
         assert (polled.json()["status"], polled.json()["error"]) == ("queued", None)
-    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert record.getMessage() == f"could not time out job {job_id}"
-    assert record.exc_info is not None
+        [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert record.name == api_module.__name__
+        assert record.getMessage() == f"could not time out job {job_id}"
+        assert record.exc_info is not None
+
+        # The write works again; the same job, still queued and overdue, expires at the next poll.
+        repolled = client.get(f"/jobs/{job_id}", headers=ALICE)
+
+        assert repolled.status_code == 200
+        assert (repolled.json()["status"], repolled.json()["error"]) == (
+            "failed",
+            queued_timeout_error(60),
+        )
+        assert repolled.json()["finished_at"] == api_module._iso(clock())
+    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
 
 
 @needs_services
@@ -1550,35 +1568,22 @@ def test_a_dispatch_failing_after_a_poll_expired_the_job_keeps_the_expiry(
             dispatched.set()
 
     monkeypatch.setattr(api_module, "dispatch", dispatching)
-
-    def get(base: str, job_id: str) -> dict:
-        request = urllib.request.Request(f"{base}/jobs/{job_id}", headers=ALICE)  # noqa: S310
-        with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310 - loopback
-            return json.loads(response.read())
-
     try:
         with serving(provider.app) as provider_url:
             env = api_env(tmp_path, provider_url, CHRIEK_QUEUED_TIMEOUT_SECONDS="60")
             app = create_app(Settings.from_env(env, Role.API), clock=clock)
             with serving(app) as base:
-                request = urllib.request.Request(  # noqa: S310 - loopback test server
-                    f"{base}/jobs",
-                    data=json.dumps({"prompt": "x"} | SMALL).encode(),
-                    headers={"Content-Type": "application/json"} | ALICE,
-                    method="POST",
-                )
-                with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310
-                    job_id = json.loads(response.read())["id"]
+                job_id = post_jobs(base)[1]["id"]
                 assert provider.arrived.acquire(timeout=10)  # dispatch held at the gate
                 clock.advance(61)
                 expired_at = clock()
-                expired = get(base, job_id)
+                expired = get_job(base, job_id)
                 assert (expired["status"], expired["error"]) == ("failed", queued_timeout_error(60))
                 clock.advance(5)
 
                 gate.set()  # the endpoint now answers 503 to the held dispatch
                 assert dispatched.wait(10), "the held dispatch never finished"
-                job = get(base, job_id)
+                job = get_job(base, job_id)
     finally:
         gate.set()
 
