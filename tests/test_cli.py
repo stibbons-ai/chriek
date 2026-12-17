@@ -117,6 +117,7 @@ def assert_config_error(process: subprocess.Popen, tmp_path: Path, message: str)
     ("setting", "value"),
     [("CHRIEK_BACKEND", "MLX"), ("CHRIEK_OFFLOAD", ""), ("CHRIEK_OFFLOAD", "sequential")],
 )
+@pytest.mark.sqlite
 def test_invalid_backend_configuration_stops_server(tmp_path, setting, value):
     assert_config_error(serve(base_env(tmp_path) | {setting: value}), tmp_path, f"{setting} must")
 
@@ -347,6 +348,7 @@ def test_mlx_without_extra_stops_before_opening_storage(tmp_path, monkeypatch, c
         ),
     ],
 )
+@pytest.mark.sqlite
 def test_invalid_configuration_exits_2_without_leaking_secrets(tmp_path, overrides, message):
     # An override of None removes the variable, so an unset variable is covered too.
     env = base_env(tmp_path) | overrides
@@ -363,12 +365,14 @@ def test_invalid_configuration_exits_2_without_leaking_secrets(tmp_path, overrid
         assert not host or host not in output.lower()
 
 
+@pytest.mark.sqlite
 def test_misspelt_tls_variables_never_start_plain_http(tmp_path):
     cert, key = make_tls_files(tmp_path / "tls")
     env = base_env(tmp_path) | {"CHRIEK_TLS_CERT_FILE": str(cert), "CHRIEK_TLS_KEY_FILE": str(key)}
     assert_config_error(serve(env), tmp_path, "CHRIEK_TLS_CERT_FILE, CHRIEK_TLS_KEY_FILE")
 
 
+@pytest.mark.sqlite
 def test_missing_public_url_exits_2_without_fallback(tmp_path):
     env = base_env(tmp_path)
     del env["CHRIEK_PUBLIC_URL"]
@@ -782,6 +786,7 @@ KEY_UNREADABLE = "CHRIEK_TLS_KEYFILE must name a readable file"
         ("encrypted-key", "CHRIEK_TLS_KEYFILE must be an unencrypted private key"),
     ],
 )
+@pytest.mark.sqlite
 def test_unusable_tls_files_stop_startup_instead_of_serving_plain_http(tmp_path, kind, message):
     cert, key = bad_tls_files(tmp_path, kind)
     process = serve(tls_env(tmp_path, cert, key), stdin=subprocess.DEVNULL)
