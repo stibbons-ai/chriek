@@ -421,8 +421,12 @@ def test_dispatch_timeout_is_named_as_such(monkeypatch, error):
             http.client.RemoteDisconnected("closed SENTINEL"),
             "sent no valid HTTP answer (RemoteDisconnected)",
         ),
+        (  # a string reason keeps the wrapper's class; its text may name the URL
+            urllib.error.URLError("unknown url type: SENTINEL"),
+            "connection failed (URLError)",
+        ),
     ],
-    ids=["refused", "reset", "bad-status-line", "remote-disconnect"],
+    ids=["refused", "reset", "bad-status-line", "remote-disconnect", "string-reason"],
 )
 def test_dispatch_names_the_transport_error_class_and_nothing_secret(
     monkeypatch, caplog, error, reason
@@ -431,7 +435,8 @@ def test_dispatch_names_the_transport_error_class_and_nothing_secret(
     store = RecordingStore(queued=True)
     dispatch_raising(monkeypatch, error, store)
     assert store.errors == [f"dispatch failed: the worker endpoint {reason}"]
-    assert f"job job-1 failed: the worker endpoint {reason}" in caplog.text
+    assert f"dispatching job job-1 failed: the worker endpoint {reason}" in caplog.text
+    assert_no_dispatch_secrets("\n".join(store.errors))
     assert_no_dispatch_secrets(caplog.text)
 
 
@@ -626,6 +631,7 @@ def test_every_role_logs_an_ipv6_bind_address_in_brackets(tmp_path, monkeypatch,
 def test_role_commands_stop_on_sqlite_before_opening_anything(
     tmp_path, monkeypatch, capsys, command
 ):
+    monkeypatch.chdir(tmp_path)  # SQLite and local storage defaults are relative to the cwd
     for name in [name for name in os.environ if name.upper().startswith("CHRIEK_")]:
         monkeypatch.delenv(name)
     env = {"CHRIEK_WORKER_TOKEN": WORKER_TOKEN}  # no CHRIEK_DATABASE_URL: SQLite
@@ -645,6 +651,7 @@ def test_role_commands_stop_on_sqlite_before_opening_anything(
         f"chriek: configuration error: chriek {command} requires CHRIEK_DATABASE_URL"
     )
     assert WORKER_TOKEN not in error
+    assert not (tmp_path / "chriek-data").exists()
 
 
 @needs_services
