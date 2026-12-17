@@ -1,12 +1,12 @@
 """Fail when a changed Python file imports a package that pyproject.toml does not declare.
 
 Run as `uv run --locked python scripts/check_direct_imports.py BASE` in the repository root.
-Only Python files added, modified or renamed between BASE and HEAD that still exist are read
-(not a repository-wide audit). A top-level import fails when the locked environment installs
-it only from distributions that no dependency list, optional extra or dependency group in
-pyproject.toml names: it works only because another package pulls it in. Standard library,
-relative, local and uninstalled imports are not judged; nor are dynamic imports. Exits 1 on
-violations; an unknown BASE or an unreadable file fails too.
+Only Python files changed between BASE and HEAD that still exist at HEAD are read (not a
+repository-wide audit). A static import at any nesting depth fails when the locked environment
+installs its top-level name only from distributions that no dependency list, optional extra
+or dependency group in pyproject.toml names: it works only because another package pulls it
+in. Standard library, relative, local and uninstalled imports are not judged; nor are dynamic
+imports. Exits 1 on violations; an unknown BASE or an unreadable file fails too.
 """
 
 import argparse

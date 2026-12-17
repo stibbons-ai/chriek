@@ -573,10 +573,10 @@ The full check, also run by CI (`.github/workflows/ci.yml`):
 uv sync --locked && uv run --locked pre-commit run jscpd --all-files && uv run ruff check . && uv run ruff format --check . && uv run pytest && uv run --locked python scripts/audit_dependencies.py
 ```
 
-CI also fails when a Python file changed by the PR or push imports a third-party package that `pyproject.toml` doesn't declare (in its dependencies, an extra or a dependency group), so it is installed only as another package's dependency. Only changed files are checked, against the locked environment; pass the commit to compare with, for example `main`:
+CI also fails when a Python file changed by the PR or push imports a third-party package that `pyproject.toml` doesn't declare (in its dependencies, an extra or a dependency group), so it is installed only as another package's dependency. Only changed files are checked. The check sees the distributions installed by CI's default `uv sync --locked`; it doesn't check imports of packages installed only by an extra, though declaring a package in an extra counts as declaring it. Pass the commit to compare with; to check your branch's committed changes, compare with its merge base:
 
 ```sh
-uv run --locked python scripts/check_direct_imports.py main
+uv run --locked python scripts/check_direct_imports.py "$(git merge-base main HEAD)"
 ```
 
 The TLS tests generate throwaway certificates with the `openssl` command, so it must be on `PATH` (OpenSSL or LibreSSL).
@@ -660,7 +660,7 @@ The MLX lock was audited on 2026-11-18 on macOS 27.2.1 arm64 with Python 3.14.6:
 
 To add context to an open alert, comment on it; don't edit its title or body. The next failed run rewrites both, and an alert whose body no longer starts with the workflow's marker is no longer recognized, so the next failure opens a second one.
 
-GitHub disables scheduled workflows automatically in a public repository with no activity for 60 days. Re-enable it under **Actions**: select **Dependency audit** in the left sidebar and click **Enable workflow**, or run:
+GitHub disables scheduled workflows automatically in a public repository with no activity for 60 days. Re-enable the Dependency audit workflow under **Actions**: select **Dependency audit** in the left sidebar and click **Enable workflow**, or run:
 
 ```sh
 gh workflow enable dependency-audit.yml

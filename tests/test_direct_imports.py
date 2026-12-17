@@ -56,11 +56,17 @@ def check(repo: Path, base: str) -> subprocess.CompletedProcess[str]:
 
 def test_a_changed_file_importing_a_transitive_only_package_fails(repo: Path) -> None:
     base = commit(repo, {"pyproject.toml": manifest(), "tests/test_x.py": "x = 1\n"})
-    commit(repo, {"tests/test_x.py": "import os\n\nimport yaml\n"})
+    source = (
+        "import os\n\nimport yaml\nimport yaml.constructor\nfrom yaml.loader import SafeLoader\n"
+        "\n\ndef load():\n    import yaml\n\n\ntry:\n    from yaml import safe_load\n"
+        "except ImportError:\n    pass\n"
+    )
+    commit(repo, {"tests/test_x.py": source})
     result = check(repo, base)
     assert result.returncode == 1
-    assert "tests/test_x.py:3: yaml" in result.stdout
-    assert "pyyaml" in result.stdout
+    # Dotted, `from`, function-nested and `try`-nested imports each report their own line.
+    for line in (3, 4, 5, 9, 13):
+        assert f"tests/test_x.py:{line}: yaml (installed by pyyaml)" in result.stdout.splitlines()
 
 
 @pytest.mark.parametrize(
@@ -109,7 +115,7 @@ def test_only_python_files_still_present_in_the_range_are_checked(repo: Path) ->
     commit(repo, {"transient.py": None})
     result = check(repo, base)
     assert result.returncode == 0, result.stdout
-    assert "1 changed Python file" in result.stdout
+    assert result.stdout.strip() == "direct imports declared: 1 changed Python file"
 
 
 def test_no_changed_python_files_passes(repo: Path) -> None:
