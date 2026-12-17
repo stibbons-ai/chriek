@@ -107,7 +107,7 @@ class FakeGitHub:
 
     def add(self, user: dict, body: str, state: str = "open", **extra: object) -> dict:
         issue = {
-            "number": len(self.issues) + 1,
+            "number": max((i["number"] for i in self.issues), default=0) + 1,
             "title": "existing",
             "body": body,
             "user": user,
@@ -165,7 +165,7 @@ def serve(fake: FakeGitHub):
                 if not fake.drop_assignees:
                     issue["assignees"] = [{"login": name} for name in body.get("assignees", [])]
                 return self.reply(201, issue)
-            issue = fake.issues[int(rest[0]) - 1]
+            (issue,) = [i for i in fake.issues if i["number"] == int(rest[0])]
             if method == "PATCH" and len(rest) == 1:
                 issue.update({k: body[k] for k in ("title", "body")})
                 return self.reply(200, issue)
@@ -205,7 +205,9 @@ def github():
     server.server_close()
 
 
-def notify(github: FakeGitHub, kind: str, run: int, attempt: int = 1) -> int:
+def run_notify(
+    github: FakeGitHub, kind: str, run: int, attempt: int = 1
+) -> subprocess.CompletedProcess[str]:
     env = {
         **os.environ,
         "GITHUB_TOKEN": "test-token",
@@ -218,8 +220,22 @@ def notify(github: FakeGitHub, kind: str, run: int, attempt: int = 1) -> int:
         "GITHUB_SHA": "abc123",
     }
     return subprocess.run(
-        [sys.executable, str(SCRIPT), "notify", "--kind", kind], env=env, check=False
-    ).returncode
+        [sys.executable, str(SCRIPT), "notify", "--kind", kind],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def notify(github: FakeGitHub, kind: str, run: int, attempt: int = 1) -> int:
+    return run_notify(github, kind, run, attempt).returncode
+
+
+def assert_failed_with_annotation(result: subprocess.CompletedProcess[str], message: str) -> None:
+    assert result.returncode != 0
+    # The Actions workflow command must start its own stdout line to become an annotation.
+    assert re.search(rf"^::error::{message}", result.stdout, re.MULTILINE), result.stdout
 
 
 def run_url(run: int, attempt: int = 1) -> str:
@@ -273,15 +289,22 @@ def test_an_older_overlapping_run_never_overwrites_a_newer_alert(github: FakeGit
     assert github.comments == {}
 
 
-def test_of_several_open_alerts_only_the_newest_is_updated(github: FakeGitHub) -> None:
-    older, newer = github.owned(run=3), github.owned(run=4)
-    snapshot = json.dumps(older)
-    assert notify(github, "vulnerable", run=5) == 0
-    assert len(github.issues) == 2
-    assert json.dumps(older) == snapshot
-    assert newer["body"].startswith(MARKER.format(run=5, attempt=1))
-    assert run_url(5) in newer["body"]
-    assert github.comments == {newer["number"]: [f"Failed again: {run_url(5)}"]}
+def test_of_several_open_alerts_only_the_highest_numbered_is_updated(github: FakeGitHub) -> None:
+    # Listing order, issue number and recorded run disagree, across two pages: the first
+    # listed records the newest run, the last listed is not the highest number.
+    github.owned(run=9, number=3)
+    github.owned(run=6, number=5)
+    highest = github.owned(run=4, number=8)
+    github.owned(run=2, number=6)
+    others = json.dumps([i for i in github.issues if i is not highest])
+    assert notify(github, "vulnerable", run=10) == 0
+    assert [i["number"] for i in github.issues] == [3, 5, 8, 6]
+    assert json.dumps([i for i in github.issues if i is not highest]) == others
+    assert highest["body"].startswith(MARKER.format(run=10, attempt=1))
+    assert run_url(10) in highest["body"]
+    assert "vulnerabilities" in highest["title"]
+    assert [a["login"] for a in highest["assignees"]] == ["dVelopment"]
+    assert github.comments == {8: [f"Failed again: {run_url(10)}"]}
 
 
 def test_alert_is_found_beyond_the_first_page(github: FakeGitHub) -> None:
@@ -324,6 +347,7 @@ def test_after_manual_closure_the_next_failure_opens_a_fresh_alert(github: FakeG
         ("none", "GET /repos/owner/repo/issues"),
         ("none", "POST /repos/owner/repo/issues"),
         ("owned", "PATCH /repos/owner/repo/issues/1"),
+        ("owned", "POST /repos/owner/repo/issues/1/assignees"),
         ("owned", "POST /repos/owner/repo/issues/1/comments"),
     ],
 )
@@ -331,7 +355,8 @@ def test_api_errors_fail_the_notification(github: FakeGitHub, setup: str, fail: 
     if setup == "owned":
         github.owned(run=1)
     github.fail = re.compile(fail)
-    assert notify(github, "vulnerable", run=2) != 0
+    result = run_notify(github, "vulnerable", run=2)
+    assert_failed_with_annotation(result, r"dependency audit alert failed: <HTTPError 500: ")
 
 
 @pytest.mark.parametrize("setup", ["none", "owned"])
@@ -339,11 +364,21 @@ def test_an_unassignable_alert_fails_the_notification(github: FakeGitHub, setup:
     if setup == "owned":
         github.owned(run=1)
     github.drop_assignees = True
-    assert notify(github, "vulnerable", run=2) != 0
+    result = run_notify(github, "vulnerable", run=2)
+    [alert] = owned_open(github)
+    assert_failed_with_annotation(
+        result, rf"alert #{alert['number']} could not be assigned to dVelopment$"
+    )
     # The alert itself still records the failure.
-    assert owned_open(github)[-1]["body"].startswith(MARKER.format(run=2, attempt=1))
+    assert alert["body"].startswith(MARKER.format(run=2, attempt=1))
 
 
 def test_unknown_kind_is_rejected_without_touching_issues(github: FakeGitHub) -> None:
-    assert notify(github, "clean", run=2) != 0
-    assert github.issues == []
+    github.owned(run=1)
+    snapshot = json.dumps(github.issues)
+    result = run_notify(github, "clean", run=2)
+    assert result.returncode != 0
+    assert "argument --kind: invalid choice: 'clean'" in result.stderr
+    assert json.dumps(github.issues) == snapshot
+    assert github.comments == {}
+    assert github.tokens == set()  # rejected before any request

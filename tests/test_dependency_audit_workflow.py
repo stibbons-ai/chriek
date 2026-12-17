@@ -13,6 +13,8 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "depe
 # Exact commands: any appended masking (`|| true`, `; exit 0`) would turn a failure green.
 AUDIT_RUN = "python3 scripts/dependency_alert.py audit"
 NOTIFY_RUN = 'python3 scripts/dependency_alert.py notify --kind "$KIND"'
+# owner/repo[/path]@<full commit SHA>: a tag or branch can be moved to code that gets the token.
+PINNED_ACTION = re.compile(r"[\w.-]+/[\w.-]+(/[\w./-]+)?@[0-9a-f]{40}")
 
 
 @pytest.fixture(scope="module")
@@ -65,6 +67,38 @@ def test_only_notify_can_write_issues_with_the_built_in_token(workflow: dict) ->
     ]
     assert checkouts
     assert all((s.get("with") or {}).get("persist-credentials") is False for s in checkouts)
+
+
+def test_the_issue_writing_job_runs_only_actions_pinned_to_commits(workflow: dict) -> None:
+    uses = [s["uses"] for s in workflow["jobs"]["notify"]["steps"] if "uses" in s]
+    assert uses
+    assert [u for u in uses if not PINNED_ACTION.fullmatch(u)] == []
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "actions/checkout@v7",
+        "actions/checkout@v7.0.1",
+        "actions/checkout@main",
+        "actions/checkout@3d3c42e",  # abbreviated SHA
+        "actions/checkout@3D3C42E5AAC5BA805825DA76410C181273BA90B1",  # a branch could be named so
+        "docker://alpine:3",
+        "./local-action",
+    ],
+)
+def test_mutable_or_abbreviated_refs_are_not_pinned(ref: str) -> None:
+    assert not PINNED_ACTION.fullmatch(ref)
+
+
+def test_nothing_can_cancel_or_skip_the_audit(workflow: dict) -> None:
+    # Workflow-wide (or audit job) concurrency would replace a pending scheduled run.
+    assert "concurrency" not in workflow
+    audit = workflow["jobs"]["audit"]
+    assert "concurrency" not in audit
+    # A condition on the audit job or on any step could skip the gate or its alert.
+    assert "if" not in audit
+    assert [s for job in workflow["jobs"].values() for s in job["steps"] if "if" in s] == []
 
 
 def test_notify_runs_after_every_failed_audit(workflow: dict) -> None:

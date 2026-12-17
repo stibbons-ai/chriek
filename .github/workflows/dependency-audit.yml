@@ -47,8 +47,9 @@ jobs:
     concurrency:
       group: dependency-audit-alert
       queue: max
+    # Actions here are pinned to commits: this job holds a token that can write issues.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 10
         with:
           persist-credentials: false

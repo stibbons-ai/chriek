@@ -573,6 +573,12 @@ The full check, also run by CI (`.github/workflows/ci.yml`):
 uv sync --locked && uv run --locked pre-commit run jscpd --all-files && uv run ruff check . && uv run ruff format --check . && uv run pytest && uv run --locked python scripts/audit_dependencies.py
 ```
 
+CI also fails when a Python file changed by the PR or push imports a third-party package that `pyproject.toml` doesn't declare (in its dependencies, an extra or a dependency group), so it is installed only as another package's dependency. Only changed files are checked. The check sees the distributions installed by CI's default `uv sync --locked`; it doesn't check imports of packages installed only by an extra, though declaring a package in an extra counts as declaring it. Pass the commit to compare with; to check your branch's committed changes, compare with its merge base:
+
+```sh
+uv run --locked python scripts/check_direct_imports.py "$(git merge-base main HEAD)"
+```
+
 The TLS tests generate throwaway certificates with the `openssl` command, so it must be on `PATH` (OpenSSL or LibreSSL).
 
 To run the tests against disposable Postgres or S3 test services (`CHRIEK_TEST_POSTGRES_URL`, `CHRIEK_TEST_S3_URL`, see `tests/conftest.py`), start pytest through the preflight, which takes the same arguments:
@@ -613,13 +619,11 @@ uv run pytest tests/test_serverless.py
 
 ### Dependency audit
 
-CI runs the same command on every PR and push to `main`:
+CI runs the dependency audit on every PR and push to `main`; run it locally with:
 
 ```sh
 uv run --locked python scripts/audit_dependencies.py
 ```
-
-`.github/workflows/dependency-audit.yml` also runs it daily on the default branch, so advisories published against an unchanged lock surface without a PR or push. A failed run opens one issue assigned to `@dVelopment` with the failed run's URL, classified as known vulnerabilities (the gate's exit 1 with its verdict), an incomplete audit, or a run that failed or timed out before the audit reached a verdict (checkout, setup or an interrupted audit; each of those steps has its own deadline, so a hang fails the run and alerts instead of cancelling it). While that issue is open, later failures update it and comment; once it is closed, the next failure opens a new one. Only the notifying job can write issues, and the run stays failed whether or not the issue was written; a notification error fails that job too. Only issues opened by `github-actions[bot]` that start with the workflow's marker are ever edited, and an alert is never overwritten by an older run (notifications queue repository-wide, at most 100 waiting). Issues are never closed automatically. `tests/test_dependency_alert.py` covers the classification and the issue handling against a fake GitHub API.
 
 It audits every third-party package locked in `uv.lock` against PyPI's vulnerability service with `pip-audit`, pinned in the `dev` group (`pip-audit==2.10.1`, its own dependencies locked too):
 
@@ -649,3 +653,15 @@ uv run --locked python scripts/audit_dependencies.py --project tests/fixtures/de
 Historical recorded run, 2026-11-12, Python 3.14.6 on macOS 27.2.1 arm64, pip-audit 2.10.1, PyPI service, with PyPI response validation: the lock as it stood then, before the `mlx` and `cuda` extras, 61 third-party packages, no known vulnerabilities (exit 0). It is not a result for the current lock. Same day: clean fixture exit 0; vulnerable fixture exit 1 with 11 advisories for `urllib3==1.26.4` (PYSEC-2021-108, PYSEC-2023-192, PYSEC-2023-212, PYSEC-2026-141, PYSEC-2026-1994, PYSEC-2026-1995, PYSEC-2026-1996, PYSEC-2026-1998, PYSEC-2026-1999, PYSEC-2026-4175, PYSEC-2026-4177); unreachable service (`HTTPS_PROXY=http://127.0.0.1:9`) exit 2; stale lock exit 2. Malformed PyPI responses are demonstrated offline only (`tests/test_dependency_audit.py`); real PyPI was not observed serving one.
 
 The MLX lock was audited on 2026-11-18 on macOS 27.2.1 arm64 with Python 3.14.6: 73 locked third-party packages, no known vulnerabilities (exit 0).
+
+#### Scheduled audit
+
+`.github/workflows/dependency-audit.yml` also runs the dependency audit daily on the default branch, so advisories published against an unchanged lock surface without a PR or push. A failed run opens one issue assigned to `@dVelopment` with the failed run's URL, classified as known vulnerabilities (the gate's exit 1 with its verdict), an incomplete audit, or a run that failed or timed out before the audit reached a verdict (checkout, setup or an interrupted audit; each of those steps has its own deadline, so a hang fails the run and alerts instead of cancelling it). While that issue is open, later failures update it and comment; once it is closed, the next failure opens a new one. Only the notifying job can write issues, and the run stays failed whether or not the issue was written; a notification error fails that job too. Only issues opened by `github-actions[bot]` that start with the workflow's marker are ever edited, and an alert is never overwritten by an older run (notifications queue repository-wide, at most 100 waiting). Issues are never closed automatically. `tests/test_dependency_alert.py` covers the classification and the issue handling against a fake GitHub API.
+
+To add context to an open alert, comment on it; don't edit its title or body. The next failed run rewrites both, and an alert whose body no longer starts with the workflow's marker is no longer recognized, so the next failure opens a second one.
+
+GitHub disables scheduled workflows automatically in a public repository with no activity for 60 days. Re-enable the Dependency audit workflow under **Actions**: select **Dependency audit** in the left sidebar and click **Enable workflow**, or run:
+
+```sh
+gh workflow enable dependency-audit.yml
+```
