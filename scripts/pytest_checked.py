@@ -14,6 +14,7 @@ Diagnostics never include credentials, URLs or probe output.
 
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -142,20 +143,24 @@ def check() -> list[str]:
                 continue
             try:
                 pending[probe] = attempt(probe, deadline, env)
-            except FileNotFoundError:
-                failures.append(
-                    f"{probe.setting}: cannot run {probe.tool}; install it or unset "
-                    f"{probe.setting} to test without {probe.service}"
-                )
-                del pending[probe]
-                continue
             except OSError as error:
-                # strerror names the cause ("Permission denied"), never the path or credentials.
-                failures.append(
-                    f"{probe.setting}: cannot run {probe.tool} ({os.strerror(error.errno)}); "
-                    f"repair the {probe.tool.split()[0]} on PATH or unset {probe.setting} to test "
-                    f"without {probe.service}"
-                )
+                tool = probe.tool.split()[0]
+                missing = isinstance(error, FileNotFoundError)
+                if missing and not shutil.which(tool, path=env.get("PATH")):
+                    failures.append(
+                        f"{probe.setting}: cannot run {probe.tool}; install it or unset "
+                        f"{probe.setting} to test without {probe.service}"
+                    )
+                else:
+                    # ENOENT for a tool on PATH: its interpreter or loader is missing.
+                    # strerror names the cause, never the path or credentials.
+                    cause = os.strerror(error.errno)
+                    if missing:
+                        cause = "interpreter or loader not found"
+                    failures.append(
+                        f"{probe.setting}: cannot run {probe.tool} ({cause}); repair the "
+                        f"{tool} on PATH or unset {probe.setting} to test without {probe.service}"
+                    )
                 del pending[probe]
                 continue
             if pending[probe] is None:

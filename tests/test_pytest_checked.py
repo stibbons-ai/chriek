@@ -440,8 +440,15 @@ def test_ipv6_s3_endpoint_is_the_origin_the_probe_checks(world, monkeypatch):
             "cannot run pg_isready (PostgreSQL client tools) (Exec format error); repair the "
             "pg_isready on PATH or unset CHRIEK_TEST_POSTGRES_URL to test without PostgreSQL",
         ),
+        (
+            # Installed, but the kernel reports ENOENT for its missing interpreter.
+            lambda tool: tool.write_text("#!/nonexistent/sh\nexit 0\n"),
+            "cannot run pg_isready (PostgreSQL client tools) (interpreter or loader not found); "
+            "repair the pg_isready on PATH or unset CHRIEK_TEST_POSTGRES_URL to test without "
+            "PostgreSQL",
+        ),
     ],
-    ids=["missing", "permission", "format"],
+    ids=["missing", "permission", "format", "interpreter"],
 )
 def test_unusable_probe_tools_fail_closed_with_safe_advice(world, break_tool, message):
     break_tool(world.bin / "pg_isready")
@@ -467,11 +474,13 @@ def preflight(monkeypatch):
 
 
 class Clock:
-    """A fake monotonic clock; each probe tool call fails and takes its tool's duration."""
+    """A fake monotonic clock; each probe tool call takes its tool's duration and fails,
+    unless the tool is in `ready`."""
 
-    def __init__(self, durations: dict[str, float]) -> None:
+    def __init__(self, durations: dict[str, float], ready: tuple[str, ...] = ()) -> None:
         self.now = 0.0
         self.durations = durations
+        self.ready = ready
         self.events: list[tuple] = []  # ("sleep", seconds) or (tool, start, tool timeout, wait)
 
     def monotonic(self) -> float:
@@ -485,13 +494,13 @@ class Clock:
         flag = "-t" if command[0] == "pg_isready" else "--max-time"
         self.events.append((command[0], self.now, int(command[command.index(flag) + 1]), timeout))
         self.now += self.durations[command[0]]
-        return subprocess.CompletedProcess(command, 2)
+        return subprocess.CompletedProcess(command, 0 if command[0] in self.ready else 2)
 
 
 @pytest.fixture
 def clock(preflight, monkeypatch):
-    def make(durations: dict[str, float]) -> Clock:
-        fake = Clock(durations)
+    def make(durations: dict[str, float], ready: tuple[str, ...] = ()) -> Clock:
+        fake = Clock(durations, ready)
         monkeypatch.setattr(preflight, "time", fake)
         monkeypatch.setattr(preflight.subprocess, "run", fake.run)
         return fake
@@ -538,6 +547,27 @@ def test_no_retry_once_the_deadline_passes_mid_round(preflight, clock, monkeypat
         "without it",
         "CHRIEK_TEST_S3_URL: S3 at 127.0.0.1:59000 not ready within 30s (curl exit status 2); "
         "start it, or unset CHRIEK_TEST_S3_URL to test without it",
+    ]
+
+
+def test_a_service_first_reached_after_the_deadline_still_gets_one_attempt(
+    preflight, clock, monkeypatch, capsys
+):
+    monkeypatch.setenv("CHRIEK_TEST_POSTGRES_URL", POSTGRES)
+    monkeypatch.setenv("CHRIEK_TEST_S3_URL", S3)
+    # PostgreSQL's first attempt outlasts the whole wait; S3 has not been tried yet.
+    fake = clock({"pg_isready": preflight.TOTAL_WAIT + 1, "curl": 0.0}, ready=("curl",))
+    failures = preflight.check()
+    # One attempt each, no pause or retry; the late one still gets a positive timeout.
+    assert fake.events == [
+        ("pg_isready", 0.0, preflight.PROBE_TIMEOUT, preflight.PROBE_TIMEOUT + 1),
+        ("curl", preflight.TOTAL_WAIT + 1, 1, 2),
+    ]
+    assert "S3 at 127.0.0.1:59000 is ready" in capsys.readouterr().err
+    assert failures == [
+        "CHRIEK_TEST_POSTGRES_URL: PostgreSQL at 127.0.0.1:55432 not ready within 30s "
+        "(pg_isready exit status 2); start it, or unset CHRIEK_TEST_POSTGRES_URL to test "
+        "without it"
     ]
 
 
