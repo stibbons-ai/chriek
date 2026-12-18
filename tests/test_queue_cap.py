@@ -23,6 +23,8 @@ from conftest import (
     watch_admission,
 )
 from sqlalchemy import event, text
+from sqlalchemy.exc import OperationalError
+from test_references import _fault_in_create
 
 from chriek.config import Role, Settings
 from chriek.store import JobStore
@@ -423,6 +425,34 @@ def test_rejection_by_fresh_jobs_still_records_the_expiry_of_stale_ones(tmp_path
         fresh = [admit(store, 500.0, cap=4).id for _ in range(2)]
         now = 1000.0
         assert admit(store, now, cap=2) is None
+        for job_id in stale:
+            assert outcome(store, job_id) == ("failed", QUEUED_TIMED_OUT, now)
+        for job_id in fresh:
+            assert outcome(store, job_id) == ("queued", None, None)
+    finally:
+        store.close()
+
+
+def test_a_lost_rejection_commit_acknowledgement_keeps_the_expiry_and_admits_nothing(
+    tmp_path, monkeypatch
+):
+    # The rejection path's COMMIT runs, then its acknowledgement is lost: not an admission
+    # commit, so the original error surfaces, not CommitOutcomeUnknown.
+    store = job_store(tmp_path)
+    try:
+        stale = [admit(store, 0.0, cap=4).id for _ in range(2)]
+        fresh = [admit(store, 500.0, cap=4).id for _ in range(2)]
+        now = 1000.0
+        error = OperationalError("COMMIT", {}, ConnectionError("connection lost"))
+        with (
+            _fault_in_create(monkeypatch, "after_commit", error) as fired,
+            pytest.raises(OperationalError) as raised,
+        ):
+            admit(store, now, cap=2)
+        assert fired == ["after_commit"]
+        assert raised.value is error
+        with connect_db(tmp_path) as db:  # nothing inserted
+            assert sorted(db.scalars(text("SELECT id FROM jobs"))) == sorted(stale + fresh)
         for job_id in stale:
             assert outcome(store, job_id) == ("failed", QUEUED_TIMED_OUT, now)
         for job_id in fresh:

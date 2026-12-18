@@ -412,7 +412,9 @@ def create_app(
             try:
                 expire()
             except OperationalError:
-                # The row was readable: report it as read; a later poll retries the write.
+                # Report the job as read before the write: its outcome is unknown, and the
+                # write may even have committed. A later poll reads the job again and retries
+                # only if it is still eligible (still queued or running, and overdue).
                 log.exception("could not time out job %s", job.id)
             else:
                 job = store.get(owner, job.id)
